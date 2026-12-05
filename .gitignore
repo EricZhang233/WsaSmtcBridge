@@ -1,0 +1,10 @@
+/.vs/
+/bin/
+/obj/
+/.embedded/
+/Playhead.dll
+/Playhead.download.nupkg
+/WsaSmtcBridge.exe
+*.user
+*.suo
+*.log

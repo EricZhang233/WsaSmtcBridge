@@ -1,0 +1,40 @@
+<Project ToolsVersion="4.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
+    <Platform Condition="'$(Platform)' == ''">x64</Platform>
+    <ProjectGuid>{BAEF5120-BD0C-437F-A10B-4529394D80C2}</ProjectGuid>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>WsaSmtcBridge</RootNamespace>
+    <AssemblyName>WsaSmtcBridge</AssemblyName>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+    <ApplicationIcon>wsa.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <WinMetadata>$(WINDIR)\System32\WinMetadata</WinMetadata>
+    <FrameworkRuntime>$(WINDIR)\Microsoft.NET\Framework64\v4.0.30319</FrameworkRuntime>
+    <BuildPowerShell Condition="'$(BuildPowerShell)' == ''">pwsh</BuildPowerShell>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="WsaSmtcBridge.cs" />
+    <None Include="WsaAndroidMedia.java;WsaAndroidMedia.zip;wsa.ico;app.manifest;README.md;build-dotnet-framework-csharp.ps1" />
+    <Reference Include="System;System.Core;System.Drawing;System.Numerics;System.Security;System.Web.Extensions;System.Windows.Forms" />
+    <Reference Include="System.Runtime;System.Runtime.WindowsRuntime;System.Runtime.InteropServices.WindowsRuntime">
+      <HintPath>$(FrameworkRuntime)\%(Identity).dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Windows.Foundation;Windows.Media;Windows.Storage">
+      <HintPath>$(WinMetadata)\%(Identity).winmd</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Playhead" Condition="Exists('$(MSBuildProjectDirectory)\Playhead.dll')">
+      <HintPath>$(MSBuildProjectDirectory)\Playhead.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Target Name="CoreCompile">
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Exec Command='&quot;$(BuildPowerShell)&quot; -NoProfile -File &quot;$(MSBuildProjectDirectory)\build-dotnet-framework-csharp.ps1&quot; -OutputPath &quot;$(IntermediateOutputPath)$(TargetFileName)&quot;' WorkingDirectory="$(MSBuildProjectDirectory)" />
+  </Target>
+</Project>
