@@ -35,7 +35,7 @@ WsaSmtcBridge 是一款 Windows 后台程序。它读取本机 WSA-Next 中 Andr
 
 ### 重建 Android 助手
 
-WsaAndroidMedia.java 是 WsaAndroidMedia.zip 的源码。使用 Java 编译器，以 Android 35 SDK 的 android.jar 为依赖运行 javac --release 8。将所有生成的类交给 D8，指定 --min-api 31 和 --lib android.jar，并输出 WsaAndroidMedia.zip。随后重新构建 Windows EXE。
+WsaAndroidMedia.java 是 WsaAndroidMedia.dex 的源码。使用 Java 编译器，以 Android 35 SDK 的 android.jar 为依赖运行 javac --release 8。将所有生成的类交给 D8，指定 --min-api 31 和 --lib android.jar，通过 --output 指向一个已创建的空目录。将生成的 classes.dex 更名为 WsaAndroidMedia.dex 并放在项目根目录，再重新构建 Windows EXE。
 
 ## 启动与参数
 
@@ -75,7 +75,7 @@ WsaAndroidMedia.java 是 WsaAndroidMedia.zip 的源码。使用 Java 编译器�
 | --- | --- |
 | WsaSmtcBridge.cs | Windows 桥接进程、SMTC 发布及 ADB 客户端。 |
 | WsaAndroidMedia.java | Android MediaSession 助手源码。 |
-| WsaAndroidMedia.zip | 构建时嵌入 EXE 的 Android 助手。 |
+| WsaAndroidMedia.dex | 构建时嵌入 EXE 的 Android 助手字节码。 |
 | WsaSmtcBridge.csproj | x64 构建项目。 |
 | build-dotnet-framework-csharp.ps1 | 打包嵌入资源并生成单文件 EXE。 |
 | wsa.ico、app.manifest | 应用图标及 Windows 清单。 |

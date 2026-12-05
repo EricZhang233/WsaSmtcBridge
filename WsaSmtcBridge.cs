@@ -79,7 +79,7 @@ internal static class Program
     private static int Run(EventWaitHandle stop)
     {
         Log("Starting " + Name + ".");
-        byte[] helper = ResourceBytes("WsaAndroidMedia.zip");
+        byte[] helper = ResourceBytes("WsaAndroidMedia.dex");
         Marshal.ThrowExceptionForHR(SetCurrentProcessExplicitAppUserModelID(AppId));
         try { ShellIdentity.Register(); } catch (Exception error) { Log("Shell identity: " + error.Message); }
         using (var window = new Form()) {
@@ -224,7 +224,7 @@ internal sealed class AndroidPipe : IDisposable
         this.helper = helper;
         using (var sha = SHA256.Create())
             hash = BitConverter.ToString(sha.ComputeHash(helper)).Replace("-", "").ToLowerInvariant();
-        guest = "/data/local/tmp/wsasmtc-" + hash.Substring(0, 20) + ".zip";
+        guest = "/data/local/tmp/wsasmtc-" + hash.Substring(0, 20) + ".dex";
     }
 
     internal void Start()

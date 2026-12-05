@@ -17,7 +17,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="WsaSmtcBridge.cs" />
-    <None Include="WsaAndroidMedia.java;WsaAndroidMedia.zip;wsa.ico;app.manifest;README.md;build-dotnet-framework-csharp.ps1" />
+    <None Include="WsaAndroidMedia.java;WsaAndroidMedia.dex;wsa.ico;app.manifest;README.md;build-dotnet-framework-csharp.ps1" />
     <Reference Include="System;System.Core;System.Drawing;System.Numerics;System.Security;System.Web.Extensions;System.Windows.Forms" />
     <Reference Include="System.Runtime;System.Runtime.WindowsRuntime;System.Runtime.InteropServices.WindowsRuntime">
       <HintPath>$(FrameworkRuntime)\%(Identity).dll</HintPath>

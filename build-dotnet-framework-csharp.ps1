@@ -62,7 +62,7 @@ $packed=Join-Path $root '.embedded'
 New-Item -ItemType Directory -Force -Path $packed | Out-Null
 $sha=[Security.Cryptography.SHA256]::Create()
 try {
-    foreach($name in 'WsaAndroidMedia.zip','Playhead.dll'){
+    foreach($name in 'WsaAndroidMedia.dex','Playhead.dll'){
         $inputBytes=[IO.File]::ReadAllBytes((Join-Path $root $name))
         $payload=Join-Path $packed ($name + '.lzms')
         $digest=Join-Path $packed ($name + '.sha256')
