@@ -20,9 +20,10 @@ using Playhead.Managers;
 using Windows.Media;
 using Windows.Storage.Streams;
 
-[assembly: AssemblyTitle("WsaSmtcBridge")]
-[assembly: AssemblyProduct("WsaSmtcBridge")]
-[assembly: AssemblyDescription("WsaSmtcBridge.eric.app")]
+[assembly: AssemblyTitle(Program.AppId)]
+[assembly: AssemblyProduct(Program.AppId)]
+[assembly: AssemblyDescription(Program.AppId)]
+[assembly: AssemblyCopyright("eric")]
 [assembly: AssemblyCompany("eric")]
 [assembly: AssemblyVersion("1.2.0.0")]
 [assembly: AssemblyFileVersion("1.2.0.0")]
@@ -38,6 +39,7 @@ internal static class Program
 {
     internal const string Name = "WsaSmtcBridge";
     internal const string AppId = "WsaSmtcBridge.eric.app";
+    internal const string DisplayName = "WSA";
     private const string MutexName = @"Local\WsaSmtcBridge.eric.app";
     private const string StopName = MutexName + ".Stop";
     internal static readonly string Cache = Path.Combine(Path.GetTempPath(), "eric", Name);
@@ -86,12 +88,9 @@ internal static class Program
             window.Text = Name;
             window.ShowInTaskbar = false;
             window.Icon = System.Drawing.Icon.ExtractAssociatedIcon(Assembly.GetEntryAssembly().Location);
-            IntPtr hwnd = window.Handle;
-            var factory = (ISmtcForWindow)(object)WindowsRuntimeMarshal.GetActivationFactory(typeof(SystemMediaTransportControls));
-            Guid iid = new Guid("99FA3FF4-1742-42A6-902E-087D41F965EC");
-            var controls = (SystemMediaTransportControls)factory.GetForWindow(hwnd, ref iid);
+            var dispatcher = window.Handle;
             using (var pipe = new AndroidPipe(helper, stop))
-            using (var publisher = new Publisher(window, controls, pipe)) {
+            using (var publisher = new Publisher(window, pipe)) {
                 var stopHandle = ThreadPool.RegisterWaitForSingleObject(stop,
                     delegate { publisher.Post(Application.ExitThread); }, null, Timeout.Infinite, true);
                 try {
@@ -798,7 +797,8 @@ internal sealed class Publisher : IDisposable
     private const string NativeWsa = "MicrosoftCorporationII.WindowsSubsystemForAndroid_8wekyb3d8bbwe!App";
     private readonly int pid = Process.GetCurrentProcess().Id;
     private readonly Form window;
-    private readonly SystemMediaTransportControls controls;
+    private Form mediaWindow;
+    private SystemMediaTransportControls controls;
     private readonly AndroidPipe pipe;
     private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 3000000 };
     private readonly System.Windows.Forms.Timer reconcile = new System.Windows.Forms.Timer { Interval = 30000 };
@@ -813,18 +813,15 @@ internal sealed class Publisher : IDisposable
     private Dictionary<string,object> media;
     private int generation, reconcilePending, primeAttempts;
     private long actionBits, duration;
+    private double playbackRate = 1.0;
     private string metadataKey, thumbnailData;
     private InMemoryRandomAccessStream art;
     private bool seekSubscribed, rateSubscribed, repeatSubscribed, shuffleSubscribed, disposed;
-    private bool refreshOwnSession;
 
-    internal Publisher(Form window, SystemMediaTransportControls controls, AndroidPipe pipe)
+    internal Publisher(Form window, AndroidPipe pipe)
     {
         this.window = window;
-        this.controls = controls;
         this.pipe = pipe;
-        controls.IsEnabled = false;
-        controls.ButtonPressed += OnButton;
         pipe.Snapshot += OnSnapshot;
         reconcile.Tick += delegate {
             if (Reconcile() && media == null) reconcile.Stop();
@@ -886,6 +883,35 @@ internal sealed class Publisher : IDisposable
             Number(media, "token") != Number(incoming, "token"));
         if (changedSession) Withdraw();
         first = media == null;
+        if (first) OpenControls();
+
+        try {
+            PublishControls(incoming, first);
+        } catch {
+            if (first) Withdraw();
+            throw;
+        }
+    }
+
+    private void OpenControls()
+    {
+        mediaWindow = new Form { Text = Program.DisplayName, ShowInTaskbar = false };
+        try {
+            var factory = (ISmtcForWindow)(object)WindowsRuntimeMarshal.GetActivationFactory(typeof(SystemMediaTransportControls));
+            Guid iid = new Guid("99FA3FF4-1742-42A6-902E-087D41F965EC");
+            controls = (SystemMediaTransportControls)factory.GetForWindow(mediaWindow.Handle, ref iid);
+            controls.IsEnabled = false;
+            controls.ButtonPressed += OnButton;
+        } catch {
+            mediaWindow.Dispose();
+            mediaWindow = null;
+            controls = null;
+            throw;
+        }
+    }
+
+    private void PublishControls(Dictionary<string,object> incoming, bool first)
+    {
         media = incoming;
         actionBits = Program.Settings.NoControl ? 0 : Number(media, "actions");
         duration = Number(media, "duration");
@@ -936,20 +962,25 @@ internal sealed class Publisher : IDisposable
         controls.PlaybackStatus = status == 2 ? MediaPlaybackStatus.Paused :
             status == 3 || status == 4 || status == 5 ? MediaPlaybackStatus.Playing : MediaPlaybackStatus.Changing;
         double speed;
-        if (status == 3 && Double.TryParse(Text(media, "rate"), NumberStyles.Float, CultureInfo.InvariantCulture, out speed) && speed > 0)
-            controls.PlaybackRate = speed;
+        double rate = status == 3 && Double.TryParse(Text(media, "rate"), NumberStyles.Float,
+            CultureInfo.InvariantCulture, out speed) && speed > 0 && !Double.IsInfinity(speed) ? speed : 1.0;
+        if (first || playbackRate != rate) {
+            controls.PlaybackRate = rate;
+            playbackRate = rate;
+        }
         if (!Program.Settings.NoTimeline) {
             var timelineValues = new SystemMediaTransportControlsTimelineProperties();
             if (timeline) {
+                timelineValues.StartTime = TimeSpan.Zero;
                 timelineValues.EndTime = TimeSpan.FromMilliseconds(duration);
                 timelineValues.Position = TimeSpan.FromMilliseconds(Math.Min(position, duration));
-                if (seekSubscribed) timelineValues.MaxSeekTime = timelineValues.EndTime;
+                timelineValues.MinSeekTime = seekSubscribed ? timelineValues.StartTime : timelineValues.Position;
+                timelineValues.MaxSeekTime = seekSubscribed ? timelineValues.EndTime : timelineValues.Position;
             }
             controls.UpdateTimelineProperties(timelineValues);
         }
         if (first) {
             primeAttempts = 0;
-            refreshOwnSession = true;
             if (!Reconcile()) prime.Start();
             reconcile.Start();
         }
@@ -999,14 +1030,6 @@ internal sealed class Publisher : IDisposable
                 if (Program.Settings.KeepNative) return true;
                 var own = sessions.FirstOrDefault(item => item.PID == pid);
                 if (own == null) return false;
-                using (var current = manager.CurrentSession) {
-                    if (current == null || current.SourceAppId == NativeWsa || !sessions.Any(item => item.PID == current.PID)
-                        || (refreshOwnSession && current.PID == pid)) {
-                        using (var info = own.GetSessionInfo()) {
-                            if (manager.SetCurrentSession(info)) refreshOwnSession = false;
-                        }
-                    }
-                }
                 foreach (var session in sessions.Where(item => item.SourceAppId == NativeWsa)) {
                     if (!IsWsaClient(session.PID)) continue;
                     using (var info = session.GetSessionInfo()) {
@@ -1192,23 +1215,33 @@ internal sealed class Publisher : IDisposable
 
     private void Withdraw()
     {
-        if (media == null) return;
+        if (mediaWindow == null) return;
         prime.Stop();
-        if (manager != null) reconcile.Stop();
-        SetEvents(false, false, false, false);
-        controls.IsEnabled = false;
-        controls.DisplayUpdater.ClearAll();
-        media = null;
-        metadataKey = null;
-        thumbnailData = null;
-        if (art != null) { art.Dispose(); art = null; }
+        reconcile.Stop();
+        try {
+            SetEvents(false, false, false, false);
+            controls.ButtonPressed -= OnButton;
+            controls.PlaybackStatus = MediaPlaybackStatus.Closed;
+            controls.IsEnabled = false;
+        } catch (Exception error) {
+            Program.Log("SMTC withdrawal: " + error.Message);
+        } finally {
+            // The media window owns this SMTC registration.
+            mediaWindow.Dispose();
+            mediaWindow = null;
+            controls = null;
+            media = null;
+            actionBits = duration = 0;
+            seekSubscribed = rateSubscribed = repeatSubscribed = shuffleSubscribed = false;
+            metadataKey = thumbnailData = null;
+            if (art != null) { art.Dispose(); art = null; }
+        }
     }
 
     public void Dispose()
     {
         disposed = true;
         pipe.Snapshot -= OnSnapshot;
-        controls.ButtonPressed -= OnButton;
         Withdraw();
         CloseManager();
         sleepTimer.Dispose();
@@ -1268,7 +1301,7 @@ internal static class ShellIdentity
     {
         var exe = Assembly.GetEntryAssembly().Location;
         using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\AppUserModelId\" + Program.AppId)) {
-            if ((string)key.GetValue("DisplayName") != Program.Name) key.SetValue("DisplayName", Program.Name);
+            if ((string)key.GetValue("DisplayName") != Program.DisplayName) key.SetValue("DisplayName", Program.DisplayName);
             if ((string)key.GetValue("IconUri") != exe) key.SetValue("IconUri", exe);
         }
 
@@ -1278,7 +1311,7 @@ internal static class ShellIdentity
         try {
             link.SetPath(exe);
             link.SetWorkingDirectory(Path.GetDirectoryName(exe));
-            link.SetDescription(Program.Name);
+            link.SetDescription(Program.DisplayName);
             link.SetIconLocation(exe, 0);
             var store = (IPropertyStore)link;
             var prop = new PropertyKey { Format = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Id = 5 };
