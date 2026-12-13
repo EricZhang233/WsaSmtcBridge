@@ -1,6 +1,6 @@
 # WsaSmtcBridge
 
-WsaSmtcBridge 是一款 Windows 后台程序。它读取本机 WSA-Next 中 Android 应用的媒体会话，将曲名、艺人、专辑、封面和播放进度显示在 Windows 系统媒体传输控件（SMTC）中，并将媒体控制操作送回 Android。
+WsaSmtcBridge 是一款 Windows 后台程序。它将本机 WSA-Next 中 Android 应用的 Media Session 转为 Windows 系统媒体传输控件（SMTC）会话并发布，并将该会话上的媒体控制操作送回 Android。
 
 ## 功能
 
@@ -14,6 +14,10 @@ WsaSmtcBridge 是一款 Windows 后台程序。它读取本机 WSA-Next 中 Andr
 - Windows 11（x64）和 WSA-Next。
 - 启用 WSA 的开发人员模式，让桥接程序可以通过本机 ADB 接口连接。若当前 WSA 配置首次要求授权，请在 Android 中确认。
 - 使用当前 Windows 用户即可运行，无需管理员权限。
+
+## 安装
+
+新安装默认部署到 `%LocalAppData%\Programs\EricSoft\WsaSmtcBridge`。升级沿用已登记的安装目录。卸载会强制结束安装目录中仍在运行的进程以及阻止文件删除的占用进程，可保留或删除 `HKCU\Software\EricSoft\WsaSmtcBridge` 下的设置。
 
 ## 构建
 
@@ -31,9 +35,9 @@ WsaSmtcBridge 是一款 Windows 后台程序。它读取本机 WSA-Next 中 Andr
 
     dotnet build .\WsaSmtcBridge.csproj -c Release -p:Platform=x64
 
-`Version.cs` 是应用和安装器的版本来源。Release 构建生成 `output/WsaSmtcBridge_<版本>.zip` 和 `output/WsaSmtcBridge_Setup_<版本>.exe`，随后清理中间目录。Debug 构建用于调试，输出 EXE 到 `bin/Debug`。运行 `dotnet clean` 可清理构建目录。
+`Version.cs` 是应用和安装器的版本来源。Release 构建生成 `output/WsaSmtcBridge_Setup_<版本>.exe`，随后清理中间目录。Debug 构建用于调试，输出 EXE 到 `bin/Debug`。运行 `dotnet clean` 可清理构建目录。
 
-发布时将两个产物随源码提交到默认分支，并从该提交创建 `v<版本>` 的 GitHub Release。工作流将上传产物、从 `.releasenote.md` 填写正文，并从默认分支清理与发布内容相同的产物。
+发布时将安装包随源码提交到默认分支，并从该提交创建 `v<版本>` 的 GitHub Release。工作流将上传安装包、从 `.releasenote.md` 填写正文，并从默认分支清理已发布的安装包。
 
 ### 重建 Android 助手
 
@@ -84,7 +88,7 @@ WsaAndroidMedia.java 是 WsaAndroidMedia.dex 的源码。使用 Java 编译器�
 
     .\WsaSmtcBridge.exe --setting-startup=disable
 
-按 Win + R 并输入 `shell:startup`，可查看当前用户的启动文件夹。自启注册状态以这里的快捷方式为准。正常启动时，如果已有指向其他位置的 WsaSmtcBridge 快捷方式，程序会将目标更新为当前 EXE 的路径，并保留快捷方式原有的运行参数。首次启用自启需要显式注册，也可以手动添加快捷方式。
+Setup 和主程序共用当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `WsaSmtcBridge.eric.app` 值。正常启动时，如果已注册的命令指向旧位置，程序会更新 EXE 路径并保留原有参数。卸载会检查并清除属于当前安装的自启值。
 
 ## 工作方式
 
@@ -118,4 +122,4 @@ WSA 图标来自 Windows Subsystem for Android。ADB 客户端遵循 [AOSP ADB �
 
 ### 第三方声明
 
-Playhead 按 [MIT 许可证](LICENSE.Playhead)分发。安装器基于 [EricSoftInstaller](https://github.com/EricZhang233/EricToolBox/tree/377d7ca/EricSoftInstaller)，其源码和许可证位于 `installer/`。
+Playhead 按 [MIT 许可证](LICENSE.Playhead)分发。安装器基于 EricSoftInstaller 的 `6906339bd84ccd9f2d2704a540c08b0cecf3847c` 提交，其源码和许可证位于 `installer/`。[上游项目](https://github.com/EricZhang233/EricToolBox/tree/main/EricSoftInstaller)

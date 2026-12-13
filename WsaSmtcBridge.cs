@@ -142,7 +142,7 @@ internal static class Program
         using (var mutex = new Mutex(false, StartupMutexName)) {
             try { mutex.WaitOne(); }
             catch (AbandonedMutexException) { }
-            try { return ShellIdentity.UpdateStartup(action); }
+            try { return LoginStartup.Update(action, typeof(Program).Assembly.Location); }
             finally { mutex.ReleaseMutex(); }
         }
     }
@@ -234,6 +234,46 @@ internal static class Program
 }
 
 internal enum StartupAction { Repair, Register, Unregister, Query }
+
+internal static class LoginStartup
+{
+    private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private static readonly System.Text.RegularExpressions.Regex Command = new System.Text.RegularExpressions.Regex(
+        @"\A[ \t]*(?:""(?<exe>[^""\r\n]+)""|(?<exe>[^""\s]+))(?<arguments>[ \t]+[^\r\n]*)?\z");
+
+    internal static bool Update(StartupAction action, string executable)
+    {
+        bool registering = action == StartupAction.Register;
+        using (var key = registering ? Registry.CurrentUser.CreateSubKey(RunKey) :
+            Registry.CurrentUser.OpenSubKey(RunKey, action != StartupAction.Query)) {
+            if (key == null) return false;
+            object value = key.GetValue(Program.AppId, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+            var command = Command.Match(value as string ?? "");
+            string registeredPath = Environment.ExpandEnvironmentVariables(command.Groups["exe"].Value);
+            bool current = String.Equals(registeredPath, executable, StringComparison.OrdinalIgnoreCase);
+            bool owned = current || (command.Success && registeredPath.IndexOfAny(Path.GetInvalidPathChars()) < 0 &&
+                Path.IsPathRooted(registeredPath) &&
+                String.Equals(Path.GetFileName(registeredPath), Program.Name + ".exe", StringComparison.OrdinalIgnoreCase));
+
+            if (action == StartupAction.Query) return owned;
+            if (action == StartupAction.Unregister) {
+                if (owned) key.DeleteValue(Program.AppId, false);
+                return false;
+            }
+            if (!owned && value != null) {
+                if (registering) throw new InvalidOperationException("The login startup name is in use by another executable.");
+                return false;
+            }
+            if (current || (!owned && !registering)) return current;
+
+            string updated = '"' + executable + '"' + (owned ? command.Groups["arguments"].Value : "");
+            if (updated.Length > 260) throw new ArgumentException("The login startup command exceeds 260 characters.");
+            var kind = owned ? key.GetValueKind(Program.AppId) : RegistryValueKind.String;
+            key.SetValue(Program.AppId, updated, kind);
+            return true;
+        }
+    }
+}
 
 internal sealed class Options
 {
@@ -1373,7 +1413,7 @@ internal static class ShellIdentity
     [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface ILink
     {
-        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, IntPtr data, uint flags);
+        void GetPath(IntPtr path, int size, IntPtr data, uint flags);
         void GetIDList(out IntPtr list);
         void SetIDList(IntPtr list);
         void GetDescription(IntPtr text, int size);
@@ -1410,85 +1450,6 @@ internal static class ShellIdentity
         void GetValue(ref PropertyKey key, out PropVariant value);
         void SetValue(ref PropertyKey key, ref PropVariant value);
         void Commit();
-    }
-
-    internal static bool UpdateStartup(StartupAction action)
-    {
-        string directory = Environment.GetFolderPath(Environment.SpecialFolder.Startup,
-            Environment.SpecialFolderOption.DoNotVerify);
-        if (String.IsNullOrEmpty(directory)) throw new IOException("Could not locate the Startup folder.");
-        return UpdateStartupShortcuts(directory, Assembly.GetEntryAssembly().Location, action);
-    }
-
-    private static bool UpdateStartupShortcuts(string directory, string exe, StartupAction action)
-    {
-        string[] shortcuts;
-        try { shortcuts = Directory.GetFiles(directory, "*.lnk"); }
-        catch (DirectoryNotFoundException) {
-            if (action != StartupAction.Register) return false;
-            Directory.CreateDirectory(directory);
-            shortcuts = new string[0];
-        }
-
-        string registeredName = Program.Name + ".lnk";
-        bool found = false;
-        foreach (string shortcut in shortcuts) {
-            bool hasRegistrationName = String.Equals(Path.GetFileName(shortcut), registeredName, StringComparison.OrdinalIgnoreCase);
-            if (UpdateStartupShortcut(shortcut, exe, hasRegistrationName, action)) {
-                if (action == StartupAction.Query) return true;
-                found = true;
-            }
-        }
-
-        if (!found && action == StartupAction.Register) {
-            var link = (ILink)new ShellLink();
-            try { SaveStartupShortcut(link, Path.Combine(directory, registeredName), exe); }
-            finally { Marshal.ReleaseComObject(link); }
-            return true;
-        }
-        return found;
-    }
-
-    private static bool UpdateStartupShortcut(string shortcut, string exe, bool hasRegistrationName, StartupAction action)
-    {
-        if (hasRegistrationName) {
-            if (action == StartupAction.Query) return true;
-            if (action == StartupAction.Unregister) {
-                File.Delete(shortcut);
-                return true;
-            }
-        }
-
-        var link = (ILink)new ShellLink();
-        try {
-            var path = new StringBuilder(32768);
-            try {
-                ((IPersistFile)link).Load(shortcut, 0);
-                const uint slgpRawPath = 4;
-                link.GetPath(path, path.Capacity, IntPtr.Zero, slgpRawPath);
-            } catch (COMException) {
-                if (hasRegistrationName) throw;
-                return false;
-            }
-
-            string target = Environment.ExpandEnvironmentVariables(path.ToString());
-            bool current = String.Equals(target, exe, StringComparison.OrdinalIgnoreCase);
-            if (!hasRegistrationName && !current &&
-                !String.Equals(Path.GetFileName(target), Program.Name + ".exe", StringComparison.OrdinalIgnoreCase))
-                return false;
-
-            if (action == StartupAction.Unregister) File.Delete(shortcut);
-            else if (action != StartupAction.Query && !current) SaveStartupShortcut(link, shortcut, exe);
-            return true;
-        } finally { Marshal.ReleaseComObject(link); }
-    }
-
-    private static void SaveStartupShortcut(ILink link, string shortcut, string exe)
-    {
-        link.SetPath(exe);
-        link.SetWorkingDirectory(Path.GetDirectoryName(exe));
-        link.SetIconLocation(exe, 0);
-        ((IPersistFile)link).Save(shortcut, true);
     }
 
     internal static void Register()

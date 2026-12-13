@@ -70,7 +70,8 @@ try {
     $argsBuild = @('/nologo', '/target:winexe', '/platform:x64', "/out:$OutputPath",
         "/win32icon:$root/wsa.ico", "/win32manifest:$manifestPath", '/r:System.Windows.Forms.dll',
         '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll', '/r:System.Numerics.dll',
-        '/r:System.Security.dll', "/r:$playhead")
+        '/r:System.Security.dll', "/r:$playhead",
+        "/resource:$root/LICENSE,LICENSE", "/resource:$root/LICENSE.Playhead,LICENSE.Playhead")
     if ($Configuration -eq 'Release') { $argsBuild += '/optimize+' }
     else { $argsBuild += '/debug:full', '/optimize-' }
     foreach ($name in 'Windows.Media', 'Windows.Foundation', 'Windows.Storage') { $argsBuild += "/r:$wm/$name.winmd" }

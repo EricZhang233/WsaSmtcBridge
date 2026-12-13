@@ -42,9 +42,8 @@
     </PropertyGroup>
     <Error Condition="'$(ExtractedVersion)' == ''" Text="Version.cs must define a three-part version." />
     <MakeDir Directories="$(PackageStaging);$(ReleaseDirectory)" />
-    <Copy SourceFiles="$(TargetPath);$(MSBuildProjectDirectory)\LICENSE;$(MSBuildProjectDirectory)\LICENSE.Playhead" DestinationFolder="$(PackageStaging)" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(PackageStaging)" />
     <Exec Command='&quot;$(BuildPowerShell)&quot; -NoProfile -NonInteractive -File &quot;$(MSBuildProjectDirectory)\installer\build-setup.ps1&quot; -Config &quot;$(MSBuildProjectDirectory)\installer\installer.yaml&quot; -PayloadPath &quot;$(PackageStaging)&quot; -DestinationPath &quot;$(IntermediateOutputPath)$(InstallerName)&quot;' WorkingDirectory="$(MSBuildProjectDirectory)" />
-    <ZipDirectory SourceDirectory="$(PackageStaging)" DestinationFile="$(ReleaseDirectory)\$(AssemblyName)_$(ExtractedVersion).zip" Overwrite="true" />
     <Copy SourceFiles="$(IntermediateOutputPath)$(InstallerName)" DestinationFolder="$(ReleaseDirectory)" />
     <OnError ExecuteTargets="RemoveBuildIntermediates" />
   </Target>

@@ -43,6 +43,7 @@ function Build-Resource([string]$Name, [string]$Uninstaller) {
     $lines = @(
         '#include <windows.h>',
         ('103 RCDATA "' + (Join-Path $thirdParty 'LICENSE').Replace('\', '\\') + '"'),
+        ('104 RCDATA "' + (Join-Path $PSScriptRoot 'LICENSE').Replace('\', '\\') + '"'),
         ('1 24 "' + (Join-Path $repo 'setup/setup.manifest').Replace('\', '\\') + '"'),
         '1 VERSIONINFO', ('FILEVERSION ' + $fileVersion.Replace('.', ',')), ('PRODUCTVERSION ' + $fileVersion.Replace('.', ',')),
         'FILEOS VOS_NT_WINDOWS32', 'FILETYPE VFT_APP', 'BEGIN', 'BLOCK "StringFileInfo"', 'BEGIN', 'BLOCK "040904B0"', 'BEGIN',
@@ -62,7 +63,7 @@ function Build-Resource([string]$Name, [string]$Uninstaller) {
 }
 function Link([string]$Name, [string[]]$Objects, [string]$Resource, [string]$Subsystem = 'WINDOWS') {
     $destination = Join-Path $intermediate "$Name.exe"
-    & link.exe /NOLOGO /LTCG /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /GUARD:CF "/MACHINE:$($settings.architecture)" "/SUBSYSTEM:$Subsystem" /MANIFEST:NO "/OUT:$destination" @Objects $Resource kernel32.lib user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib propsys.lib uuid.lib bcrypt.lib comctl32.lib dwmapi.lib uxtheme.lib version.lib | Out-Host
+    & link.exe /NOLOGO /LTCG /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /GUARD:CF "/MACHINE:$($settings.architecture)" "/SUBSYSTEM:$Subsystem" /MANIFEST:NO "/OUT:$destination" @Objects $Resource kernel32.lib user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib advapi32.lib propsys.lib uuid.lib bcrypt.lib comctl32.lib dwmapi.lib uxtheme.lib version.lib rstrtmgr.lib | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Native link failed: $Name" }
     return $destination
 }

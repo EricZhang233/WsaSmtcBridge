@@ -20,8 +20,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
-      - name: Verify tagged version, packages and notes
-        id: artifacts
+      - name: Verify tagged version, installer and notes
+        id: package
         shell: bash
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
@@ -31,54 +31,47 @@ jobs:
             echo "::error::The release tag must match Version.cs."
             exit 1
           fi
-          portable="output/WsaSmtcBridge_$version.zip"
           installer="output/WsaSmtcBridge_Setup_$version.exe"
-          for file in "$portable" "$installer" .releasenote.md; do
+          for file in "$installer" .releasenote.md; do
             if [[ ! -s "$file" ]]; then
               echo "::error file=$file::Required release file is missing or empty."
               exit 1
             fi
           done
-          printf 'portable=%s\ninstaller=%s\n' "$portable" "$installer" >> "$GITHUB_OUTPUT"
+          printf 'installer=%s\n' "$installer" >> "$GITHUB_OUTPUT"
 
-      - name: Upload packages and publish release notes
+      - name: Upload the installer and publish release notes
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60
         with:
           tag_name: ${{ github.event.release.tag_name }}
           body_path: .releasenote.md
           fail_on_unmatched_files: true
-          files: |
-            ${{ steps.artifacts.outputs.portable }}
-            ${{ steps.artifacts.outputs.installer }}
+          files: ${{ steps.package.outputs.installer }}
 
-      - name: Remove the published packages from the default branch
+      - name: Remove the published installer from the default branch
         shell: bash
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           RELEASE_COMMIT: ${{ github.sha }}
-          PORTABLE: ${{ steps.artifacts.outputs.portable }}
-          INSTALLER: ${{ steps.artifacts.outputs.installer }}
+          INSTALLER: ${{ steps.package.outputs.installer }}
         run: |
           git config user.name "eric-bot"
           git config user.email "ericzhang233@outlook.com"
           for attempt in 1 2 3; do
             git fetch --no-tags origin "refs/heads/$DEFAULT_BRANCH"
             git switch --detach FETCH_HEAD
-            for file in "$PORTABLE" "$INSTALLER"; do
-              if current=$(git rev-parse --verify "HEAD:$file" 2>/dev/null); then
-                published=$(git rev-parse --verify "$RELEASE_COMMIT:$file")
-                if [[ "$current" == "$published" ]]; then
-                  git rm -- "$file"
-                fi
-              fi
-            done
-            if git diff --cached --quiet; then
+            if ! current=$(git rev-parse --verify "HEAD:$INSTALLER" 2>/dev/null); then
               exit 0
             fi
-            git commit -m "chore: remove published release packages"
+            published=$(git rev-parse --verify "$RELEASE_COMMIT:$INSTALLER")
+            if [[ "$current" != "$published" ]]; then
+              exit 0
+            fi
+            git rm -- "$INSTALLER"
+            git commit -m "chore: remove published installer"
             if git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"; then
               exit 0
             fi
           done
-          echo "::error::Could not remove the published packages from $DEFAULT_BRANCH."
+          echo "::error::Could not remove the published installer from $DEFAULT_BRANCH."
           exit 1

@@ -25,6 +25,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 if (!help.empty() && !extractHelp.empty()) help += L"\n";
                 help += extractHelp;
             }
+            if (setup::StartupMode != setup::StartupPolicy::Disabled) {
+                auto startupHelp = setup::Text(setup::StartupMode == setup::StartupPolicy::Required ?
+                    "Installer_StartupRequiredHelp" : "Installer_StartupHelp");
+                if (!help.empty() && !startupHelp.empty()) help += L"\n";
+                help += startupHelp;
+            }
             std::cout << setup::Utf8(help) << std::endl;
 #endif
             CoUninitialize();
@@ -70,8 +76,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 return;
             }
             auto root = setup::Install(selected, package, setup::Resource(102), setup::Version);
-            if (!selected.stage && (!selected.update || selected.loginStartup.has_value()))
-                setup::SetLoginStartup(root, selected.loginStartup.value_or(true));
             if (quiet && setup::RestartAfterInstall && !selected.stage) {
                 auto executable = setup::fs::path(root) / setup::MainExecutable;
                 SHELLEXECUTEINFOW start{ sizeof(start) };
