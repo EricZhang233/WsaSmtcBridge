@@ -27,6 +27,7 @@
     <Reference Include="Windows" HintPath="$(WindowsSdkMetadata)" Private="false" Condition="'$(UseSystemWinMetadata)' != 'true'" />
     <EmbeddedResource Include="LICENSE" LogicalName="LICENSE" />
     <EmbeddedResource Include="LICENSE.Playhead" LogicalName="LICENSE.Playhead" />
+    <UpToDateCheckInput Include="WsaAndroidMedia.java" />
   </ItemGroup>
 
   <UsingTask TaskName="PackBridgeResources" TaskFactory="RoslynCodeTaskFactory"
@@ -91,9 +92,48 @@ public sealed class PackBridgeResources : Task
     </Task>
   </UsingTask>
 
-  <Target Name="PrepareBridgeInputs" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+  <Target Name="ResolveAndroidBuildInputs">
+    <PropertyGroup>
+      <AndroidSdkDirectory Condition="'$(AndroidSdkDirectory)' == ''">$(ANDROID_HOME)</AndroidSdkDirectory>
+      <AndroidSdkDirectory Condition="'$(AndroidSdkDirectory)' == ''">$(ANDROID_SDK_ROOT)</AndroidSdkDirectory>
+      <JavaHome Condition="'$(JavaHome)' == ''">$(JAVA_HOME_17_X64)</JavaHome>
+      <JavaHome Condition="'$(JavaHome)' == ''">$(JAVA_HOME)</JavaHome>
+      <Javac>$(JavaHome)\bin\javac.exe</Javac>
+      <Java>$(JavaHome)\bin\java.exe</Java>
+      <AndroidApiJar>$(AndroidSdkDirectory)\platforms\android-35\android.jar</AndroidApiJar>
+      <D8Jar>$(AndroidSdkDirectory)\build-tools\36.0.0\lib\d8.jar</D8Jar>
+      <AndroidIntermediate>$(IntermediateOutputPath)android\</AndroidIntermediate>
+      <AndroidHelperDex>$(AndroidIntermediate)WsaAndroidMedia.dex</AndroidHelperDex>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(Javac)') or !Exists('$(Java)')" Text="Set JAVA_HOME to an installed JDK 17 or newer." />
+    <Error Condition="!Exists('$(AndroidApiJar)') or !Exists('$(D8Jar)')" Text="Set ANDROID_HOME to an Android SDK with platform android-35 and Build Tools 36.0.0." />
+  </Target>
+
+  <Target Name="BuildAndroidHelper" DependsOnTargets="ResolveAndroidBuildInputs"
+          Inputs="$(MSBuildProjectFullPath);WsaAndroidMedia.java;$(AndroidApiJar);$(D8Jar);$(Java);$(Javac)"
+          Outputs="$(AndroidHelperDex)">
+    <PropertyGroup>
+      <AndroidClasses>$(AndroidIntermediate)classes</AndroidClasses>
+      <AndroidDexStaging>$(AndroidIntermediate)dex</AndroidDexStaging>
+    </PropertyGroup>
+    <MakeDir Directories="$(AndroidClasses);$(AndroidDexStaging)" />
+    <ItemGroup>
+      <PreviousAndroidOutputs Include="$(AndroidClasses)\**\*.class;$(AndroidDexStaging)\*.dex" />
+    </ItemGroup>
+    <Delete Files="@(PreviousAndroidOutputs)" />
+    <Message Text="Compiling WsaAndroidMedia.java to DEX." Importance="high" />
+    <Exec Command="&quot;$(Javac)&quot; --release 8 -classpath &quot;$(AndroidApiJar)&quot; -d &quot;$(AndroidClasses)&quot; WsaAndroidMedia.java" />
+    <ItemGroup>
+      <AndroidClass Include="$(AndroidClasses)\**\*.class" />
+    </ItemGroup>
+    <Exec Command="&quot;$(Java)&quot; -cp &quot;$(D8Jar)&quot; com.android.tools.r8.D8 --min-api 31 --lib &quot;$(AndroidApiJar)&quot; --output &quot;$(AndroidDexStaging)&quot; @(AndroidClass->'&quot;%(FullPath)&quot;', ' ')" />
+    <Error Condition="Exists('$(AndroidDexStaging)\classes2.dex')" Text="The Android helper must fit in one DEX file." />
+    <Copy SourceFiles="$(AndroidDexStaging)\classes.dex" DestinationFiles="$(AndroidHelperDex)" />
+  </Target>
+
+  <Target Name="PrepareBridgeInputs" BeforeTargets="PrepareForBuild" DependsOnTargets="BuildAndroidHelper"
+          Condition="'$(DesignTimeBuild)' != 'true'">
     <Error Condition="'$(BridgeVersion)' == ''" Text="Version.cs must define a three-part version." />
-    <Error Condition="!Exists('$(AndroidHelperDex)')" Text="Set AndroidHelperDex to the compiled Android helper DEX file." />
     <Error Condition="'$(UseSystemWinMetadata)' != 'true' and !Exists('$(WindowsSdkMetadata)')" Text="Windows Runtime metadata was not found. Install Windows SDK 10.0.26100.0 or set WindowsSdkMetadata." />
 
     <PropertyGroup>
@@ -113,7 +153,7 @@ public sealed class PackBridgeResources : Task
     <ItemGroup>
       <PackedResource Include="@(ResourceToPack->'$(PackedResourceDirectory)%(ResourceName).lzms');@(ResourceToPack->'$(PackedResourceDirectory)%(ResourceName).sha256')" />
       <EmbeddedResource Include="@(PackedResource)" LogicalName="%(PackedResource.Filename)%(PackedResource.Extension)" />
-      <FileWrites Include="$(ApplicationManifest);@(PackedResource)" />
+      <FileWrites Include="$(ApplicationManifest);@(PackedResource);$(AndroidIntermediate)**\*" />
     </ItemGroup>
   </Target>
 </Project>

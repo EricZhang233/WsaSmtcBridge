@@ -57,7 +57,7 @@ WsaSmtcBridge 在后台将 WSA-Next 中 Android 应用的 Media Session 转换�
 
 ## 源码与发布
 
-Windows 桥接程序位于 `WsaSmtcBridge.cs`，Android 助手源码位于 `WsaAndroidMedia.java`，安装器配置位于 `installer/installer.yaml`。
+Windows 桥接程序位于 `WsaSmtcBridge.cs`，Android 助手源码位于 `WsaAndroidMedia.java`，安装器配置位于 `installer/installer.yaml`。项目构建时会用 Java 编译器和 D8 生成并嵌入 DEX。构建环境需要 JDK 17 或更新版本，以及包含 Android 35 平台和 Build Tools 36.0.0 的 Android SDK。
 
 应用和安装器版本由 `Version.cs` 统一定义。在 GitHub 上发布与之匹配的 `v<版本>` Release 后，工作流会检出该标签对应的提交，编译 Android 助手和 Windows 桥接程序，构建并附加 x64 安装包，并用 `.releasenote.md` 更新发布说明。
 

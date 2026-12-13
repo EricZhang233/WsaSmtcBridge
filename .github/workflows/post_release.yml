@@ -37,23 +37,6 @@ jobs:
           }
           "number=$version" >> $env:GITHUB_OUTPUT
 
-      - name: Build the Android helper
-        shell: pwsh
-        run: |
-          $androidJar = Join-Path $env:ANDROID_HOME 'platforms/android-35/android.jar'
-          $d8 = Join-Path $env:ANDROID_HOME 'build-tools/36.0.0/lib/d8.jar'
-          $java = Join-Path $env:JAVA_HOME_17_X64 'bin/java.exe'
-          $javac = Join-Path $env:JAVA_HOME_17_X64 'bin/javac.exe'
-          $build = Join-Path $env:RUNNER_TEMP 'wsb-android'
-          $classes = Join-Path $build 'classes'
-          $null = New-Item -ItemType Directory -Path $classes
-          & $javac --release 8 -classpath $androidJar -d $classes WsaAndroidMedia.java
-          if ($LASTEXITCODE -ne 0) { throw 'Java compilation failed.' }
-          $classFiles = @(Get-ChildItem -LiteralPath $classes -Filter '*.class' -File -Recurse | Select-Object -ExpandProperty FullName)
-          & $java -cp $d8 com.android.tools.r8.D8 --min-api 31 --lib $androidJar --output $build @classFiles
-          if ($LASTEXITCODE -ne 0) { throw 'DEX compilation failed.' }
-          "WSB_ANDROID_DEX=$(Join-Path $build 'classes.dex')" >> $env:GITHUB_ENV
-
       - name: Build and package the Windows installer
         id: package
         shell: pwsh
@@ -61,7 +44,7 @@ jobs:
           BRIDGE_VERSION: ${{ steps.version.outputs.number }}
         run: |
           $build = Join-Path $env:RUNNER_TEMP 'wsb-app'
-          dotnet build WsaSmtcBridge.csproj --configuration Release --output $build "-p:AndroidHelperDex=$env:WSB_ANDROID_DEX"
+          dotnet build WsaSmtcBridge.csproj --configuration Release --output $build
           if ($LASTEXITCODE -ne 0) { throw 'Windows bridge build failed.' }
 
           $payload = Join-Path $env:RUNNER_TEMP 'wsb-payload'
