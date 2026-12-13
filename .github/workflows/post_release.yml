@@ -1,4 +1,4 @@
-name: WsaSmtcBridge-PostRelease
+name: Build and attach WsaSmtcBridge installer
 
 on:
   release:
@@ -14,64 +14,71 @@ concurrency:
 jobs:
   publish:
     if: startsWith(github.event.release.tag_name, 'v')
-    runs-on: ubuntu-latest
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Verify tagged version, installer and notes
-        id: package
-        shell: bash
+      - name: Verify release version
+        id: version
+        shell: pwsh
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          version=$(sed -nE 's/^[[:space:]]*internal const string Version = "([0-9]+\.[0-9]+\.[0-9]+)";[[:space:]]*$/\1/p' Version.cs)
-          if [[ -z "$version" || "$RELEASE_TAG" != "v$version" ]]; then
-            echo "::error::The release tag must match Version.cs."
-            exit 1
-          fi
-          installer="output/WsaSmtcBridge_Setup_$version.exe"
-          for file in "$installer" .releasenote.md; do
-            if [[ ! -s "$file" ]]; then
-              echo "::error file=$file::Required release file is missing or empty."
-              exit 1
-            fi
-          done
-          printf 'installer=%s\n' "$installer" >> "$GITHUB_OUTPUT"
+          $source = Get-Content -LiteralPath Version.cs -Raw
+          $version = [regex]::Match($source, '(?m)^\s*internal const string Version = "([0-9]+\.[0-9]+\.[0-9]+)";\s*$').Groups[1].Value
+          if (-not $version -or $env:RELEASE_TAG -cne "v$version") {
+              throw 'The release tag must match Version.cs.'
+          }
+          if ((Get-Item -LiteralPath .releasenote.md).Length -eq 0) {
+              throw '.releasenote.md is empty.'
+          }
+          "number=$version" >> $env:GITHUB_OUTPUT
 
-      - name: Upload the installer and publish release notes
+      - name: Build the Android helper
+        shell: pwsh
+        run: |
+          $androidJar = Join-Path $env:ANDROID_HOME 'platforms/android-35/android.jar'
+          $d8 = Join-Path $env:ANDROID_HOME 'build-tools/36.0.0/lib/d8.jar'
+          $java = Join-Path $env:JAVA_HOME_17_X64 'bin/java.exe'
+          $javac = Join-Path $env:JAVA_HOME_17_X64 'bin/javac.exe'
+          $build = Join-Path $env:RUNNER_TEMP 'wsb-android'
+          $classes = Join-Path $build 'classes'
+          $null = New-Item -ItemType Directory -Path $classes
+          & $javac --release 8 -classpath $androidJar -d $classes WsaAndroidMedia.java
+          if ($LASTEXITCODE -ne 0) { throw 'Java compilation failed.' }
+          $classFiles = @(Get-ChildItem -LiteralPath $classes -Filter '*.class' -File -Recurse | Select-Object -ExpandProperty FullName)
+          & $java -cp $d8 com.android.tools.r8.D8 --min-api 31 --lib $androidJar --output $build @classFiles
+          if ($LASTEXITCODE -ne 0) { throw 'DEX compilation failed.' }
+          "WSB_ANDROID_DEX=$(Join-Path $build 'classes.dex')" >> $env:GITHUB_ENV
+
+      - name: Build and package the Windows installer
+        id: package
+        shell: pwsh
+        env:
+          BRIDGE_VERSION: ${{ steps.version.outputs.number }}
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'wsb-app'
+          dotnet build WsaSmtcBridge.csproj --configuration Release --output $build "-p:AndroidHelperDex=$env:WSB_ANDROID_DEX"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows bridge build failed.' }
+
+          $payload = Join-Path $env:RUNNER_TEMP 'wsb-payload'
+          $null = New-Item -ItemType Directory -Path $payload
+          Copy-Item -LiteralPath (Join-Path $build 'WsaSmtcBridge.exe') -Destination $payload
+          $installer = Join-Path $env:RUNNER_TEMP "WsaSmtcBridge_Setup_$env:BRIDGE_VERSION.exe"
+          ./installer/build-setup.ps1 -Config ./installer/installer.yaml -PayloadPath $payload -DestinationPath $installer | Out-Host
+          $setup = Get-Item -LiteralPath $installer
+          if ($setup.Length -eq 0 -or $setup.VersionInfo.ProductVersion -cne $env:BRIDGE_VERSION) {
+              throw 'The installer is empty or has the wrong version.'
+          }
+          "installer=$($installer.Replace('\', '/'))" >> $env:GITHUB_OUTPUT
+
+      - name: Attach the installer and update release notes
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60
         with:
           tag_name: ${{ github.event.release.tag_name }}
           body_path: .releasenote.md
           fail_on_unmatched_files: true
           files: ${{ steps.package.outputs.installer }}
-
-      - name: Remove the published installer from the default branch
-        shell: bash
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          RELEASE_COMMIT: ${{ github.sha }}
-          INSTALLER: ${{ steps.package.outputs.installer }}
-        run: |
-          git config user.name "eric-bot"
-          git config user.email "ericzhang233@outlook.com"
-          for attempt in 1 2 3; do
-            git fetch --no-tags origin "refs/heads/$DEFAULT_BRANCH"
-            git switch --detach FETCH_HEAD
-            if ! current=$(git rev-parse --verify "HEAD:$INSTALLER" 2>/dev/null); then
-              exit 0
-            fi
-            published=$(git rev-parse --verify "$RELEASE_COMMIT:$INSTALLER")
-            if [[ "$current" != "$published" ]]; then
-              exit 0
-            fi
-            git rm -- "$INSTALLER"
-            git commit -m "chore: remove published installer"
-            if git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"; then
-              exit 0
-            fi
-          done
-          echo "::error::Could not remove the published installer from $DEFAULT_BRANCH."
-          exit 1

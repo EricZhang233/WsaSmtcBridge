@@ -1,9 +1,11 @@
 /.vs/
 /bin/
 /obj/
+/output/
 /.embedded/
 /Playhead.dll
 /Playhead.download.nupkg
+/WsaAndroidMedia.dex
 /WsaSmtcBridge.exe
 *.user
 *.suo
