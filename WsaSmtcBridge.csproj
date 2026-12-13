@@ -13,10 +13,11 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <WinMetadata>$(WINDIR)\System32\WinMetadata</WinMetadata>
     <FrameworkRuntime>$(WINDIR)\Microsoft.NET\Framework64\v4.0.30319</FrameworkRuntime>
-    <BuildPowerShell Condition="'$(BuildPowerShell)' == ''">pwsh</BuildPowerShell>
+    <BuildPowerShell Condition="'$(BuildPowerShell)' == ''">pwsh.exe</BuildPowerShell>
+    <ReleaseDirectory>$(MSBuildProjectDirectory)\output</ReleaseDirectory>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="WsaSmtcBridge.cs" />
+    <Compile Include="WsaSmtcBridge.cs;Version.cs" />
     <None Include="WsaAndroidMedia.java;WsaAndroidMedia.dex;wsa.ico;app.manifest;README.md;build-dotnet-framework-csharp.ps1" />
     <Reference Include="System;System.Core;System.Drawing;System.Numerics;System.Security;System.Web.Extensions;System.Windows.Forms" />
     <Reference Include="System.Runtime;System.Runtime.WindowsRuntime;System.Runtime.InteropServices.WindowsRuntime">
@@ -27,14 +28,28 @@
       <HintPath>$(WinMetadata)\%(Identity).winmd</HintPath>
       <Private>False</Private>
     </Reference>
-    <Reference Include="Playhead" Condition="Exists('$(MSBuildProjectDirectory)\Playhead.dll')">
-      <HintPath>$(MSBuildProjectDirectory)\Playhead.dll</HintPath>
-      <Private>False</Private>
-    </Reference>
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <Target Name="CoreCompile">
     <MakeDir Directories="$(IntermediateOutputPath)" />
-    <Exec Command='&quot;$(BuildPowerShell)&quot; -NoProfile -File &quot;$(MSBuildProjectDirectory)\build-dotnet-framework-csharp.ps1&quot; -OutputPath &quot;$(IntermediateOutputPath)$(TargetFileName)&quot;' WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <Exec Command='&quot;$(BuildPowerShell)&quot; -NoProfile -NonInteractive -File &quot;$(MSBuildProjectDirectory)\build-dotnet-framework-csharp.ps1&quot; -Configuration &quot;$(Configuration)&quot; -OutputPath &quot;$(IntermediateOutputPath)$(TargetFileName)&quot;' WorkingDirectory="$(MSBuildProjectDirectory)" />
+  </Target>
+  <Target Name="PackageRelease" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <ExtractedVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)\Version.cs')), '(?&lt;=Version = ")[0-9]+\.[0-9]+\.[0-9]+(?=";)').Value)</ExtractedVersion>
+      <PackageStaging>$(IntermediateOutputPath)package</PackageStaging>
+      <InstallerName>$(AssemblyName)_Setup_$(ExtractedVersion).exe</InstallerName>
+    </PropertyGroup>
+    <Error Condition="'$(ExtractedVersion)' == ''" Text="Version.cs must define a three-part version." />
+    <MakeDir Directories="$(PackageStaging);$(ReleaseDirectory)" />
+    <Copy SourceFiles="$(TargetPath);$(MSBuildProjectDirectory)\LICENSE;$(MSBuildProjectDirectory)\LICENSE.Playhead" DestinationFolder="$(PackageStaging)" />
+    <Exec Command='&quot;$(BuildPowerShell)&quot; -NoProfile -NonInteractive -File &quot;$(MSBuildProjectDirectory)\installer\build-setup.ps1&quot; -Config &quot;$(MSBuildProjectDirectory)\installer\installer.yaml&quot; -PayloadPath &quot;$(PackageStaging)&quot; -DestinationPath &quot;$(IntermediateOutputPath)$(InstallerName)&quot;' WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <ZipDirectory SourceDirectory="$(PackageStaging)" DestinationFile="$(ReleaseDirectory)\$(AssemblyName)_$(ExtractedVersion).zip" Overwrite="true" />
+    <Copy SourceFiles="$(IntermediateOutputPath)$(InstallerName)" DestinationFolder="$(ReleaseDirectory)" />
+    <OnError ExecuteTargets="RemoveBuildIntermediates" />
+  </Target>
+  <Target Name="CleanAfterRelease" AfterTargets="PackageRelease" Condition="'$(Configuration)' == 'Release'" DependsOnTargets="RemoveBuildIntermediates" />
+  <Target Name="RemoveBuildIntermediates" AfterTargets="Clean">
+    <RemoveDir Directories="$(MSBuildProjectDirectory)\bin;$(MSBuildProjectDirectory)\obj;$(MSBuildProjectDirectory)\.embedded" />
   </Target>
 </Project>

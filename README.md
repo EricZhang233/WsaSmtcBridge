@@ -17,7 +17,7 @@ WsaSmtcBridge 是一款 Windows 后台程序。它读取本机 WSA-Next 中 Andr
 
 ## 构建
 
-### 使用 Windows 自带编译器
+### 单独生成便携 EXE
 
 下载仓库源码 ZIP 并解压，在项目目录运行：
 
@@ -25,13 +25,15 @@ WsaSmtcBridge 是一款 Windows 后台程序。它读取本机 WSA-Next 中 Andr
 
 脚本使用 Windows 自带的 .NET Framework C# 编译器及系统 WinRT 元数据。首次构建会从 NuGet 下载 Playhead 1.0.4。生成文件为项目目录中的 WsaSmtcBridge.exe。
 
-### Visual Studio 或 .NET CLI
+### 发布构建
 
-安装 .NET Framework 4.8 targeting pack，并确保 PowerShell 7 可从 PATH 调用。在 Visual Studio 打开 WsaSmtcBridge.csproj 后选择 Release 和 x64，或运行：
+安装 .NET Framework 4.8 targeting pack、PowerShell 7、Visual Studio 的 C++ x64 构建工具和 Windows SDK。在 Visual Studio 打开 WsaSmtcBridge.csproj 后选择 Release 和 x64，或运行以下命令。
 
     dotnet build .\WsaSmtcBridge.csproj -c Release -p:Platform=x64
 
-生成文件位于 bin\Release\WsaSmtcBridge.exe。
+`Version.cs` 是应用和安装器的版本来源。Release 构建生成 `output/WsaSmtcBridge_<版本>.zip` 和 `output/WsaSmtcBridge_Setup_<版本>.exe`，随后清理中间目录。Debug 构建用于调试，输出 EXE 到 `bin/Debug`。运行 `dotnet clean` 可清理构建目录。
+
+发布时将两个产物随源码提交到默认分支，并从该提交创建 `v<版本>` 的 GitHub Release。工作流将上传产物、从 `.releasenote.md` 填写正文，并从默认分支清理与发布内容相同的产物。
 
 ### 重建 Android 助手
 
@@ -43,19 +45,46 @@ WsaAndroidMedia.java 是 WsaAndroidMedia.dex 的源码。使用 Java 编译器�
 
 | 参数 | 作用 |
 | --- | --- |
-| --no-control | 仅显示媒体信息，关闭控制回传。 |
-| --no-timeline | 关闭进度时间轴。 |
-| --keep-native-wsa-session | 保留原生 WSA 媒体卡片。 |
-| --device=PORT | 指定本机 ADB 端口，也可写为 --device=127.0.0.1:PORT。默认自动发现。 |
-| --disconnect-sec=N | 设置连接重试的最大退避间隔，默认 30 秒。 |
-| --resume-session | 启动后立即尝试接入现有会话，可用于替换正在运行的桥接版本。 |
-| --verbose | 在日志之外将诊断信息写入标准错误。 |
-| --no-dialogs | 关闭错误对话框。 |
-| --stop | 通知后台实例退出并清理媒体卡片。 |
+| `--runargs-no-control` | 仅显示媒体信息，关闭控制回传。 |
+| `--runargs-no-timeline` | 关闭进度时间轴。 |
+| `--runargs-keep-native-wsa-session` | 保留原生 WSA 媒体卡片。 |
+| `--runargs-device=PORT` | 指定本机 ADB 端口，也可写为 `--runargs-device=127.0.0.1:PORT`。默认自动发现。 |
+| `--runargs-disconnect-sec=N` | 仅本次运行使用指定的最大重试退避间隔。 |
+| `--runargs-resume-session` | 启动后立即尝试接入现有会话，可用于替换正在运行的桥接版本。 |
+| `--runargs-verbose` | 在日志之外将诊断信息写入标准错误。 |
+| `--runargs-no-dialogs` | 关闭错误对话框。 |
+| `--runargs-stop` | 通知后台实例退出并清理媒体卡片。 |
+
+### 设置
+
+| 参数 | 作用 |
+| --- | --- |
+| `--setting-startup=enable` | 为当前用户注册登录自启。 |
+| `--setting-startup=disable` | 为当前用户取消登录自启。 |
+| `--setting-disconnect-sec=N` | 设置重连的最大退避间隔，可设为 1–3600 秒，默认 30 秒。 |
+
+以 `--setting` 开头的命令仅用于设置。每次执行一项，完成后退出，正在运行的后台实例会继续使用其启动时的设置。重试间隔保存在 `HKCU\Software\EricSoft\WsaSmtcBridge` 的 `DisconnectSeconds` 值中，下次启动时读取。`--runargs-` 参数只覆盖本次运行。
+
+省略等号或留空等号后的值可查询当前设置。自启输出 `enable` 或 `disable`，重试间隔输出秒数。在 PowerShell 中可用以下命令查询。
+
+~~~powershell
+.\WsaSmtcBridge.exe --setting-startup | Out-Default
+.\WsaSmtcBridge.exe --setting-disconnect-sec= | Out-Default
+~~~
 
 ## 开机自启设置
 
-按 Win + R，输入 shell:startup，打开当前用户的启动文件夹。将 WsaSmtcBridge.exe 的快捷方式放入该目录，下次登录时会自动运行。
+首次使用 Setup 安装时，「登录 Windows 时启动」默认勾选，可以在安装界面关闭。静默安装可传入 `--no-startup`。升级沿用当前系统中的自启状态，也可以通过 `--startup` 或 `--no-startup` 显式设置。
+
+在 PowerShell 中运行以下命令启用登录自启。
+
+    .\WsaSmtcBridge.exe --setting-startup=enable
+
+运行以下命令取消登录自启。
+
+    .\WsaSmtcBridge.exe --setting-startup=disable
+
+按 Win + R 并输入 `shell:startup`，可查看当前用户的启动文件夹。自启注册状态以这里的快捷方式为准。正常启动时，如果已有指向其他位置的 WsaSmtcBridge 快捷方式，程序会将目标更新为当前 EXE 的路径，并保留快捷方式原有的运行参数。首次启用自启需要显式注册，也可以手动添加快捷方式。
 
 ## 工作方式
 
@@ -77,6 +106,7 @@ WsaAndroidMedia.java 是 WsaAndroidMedia.dex 的源码。使用 Java 编译器�
 | WsaAndroidMedia.java | Android MediaSession 助手源码。 |
 | WsaAndroidMedia.dex | 构建时嵌入 EXE 的 Android 助手字节码。 |
 | WsaSmtcBridge.csproj | x64 构建项目。 |
+| Version.cs | 应用、安装器和发布包的版本来源。 |
 | build-dotnet-framework-csharp.ps1 | 打包嵌入资源并生成单文件 EXE。 |
 | wsa.ico、app.manifest | 应用图标及 Windows 清单。 |
 
@@ -88,28 +118,4 @@ WSA 图标来自 Windows Subsystem for Android。ADB 客户端遵循 [AOSP ADB �
 
 ### 第三方声明
 
-Playhead 按以下 MIT 许可证分发。
-
-~~~text
-MIT License
-
-Copyright (c) 2026 Taiizor
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-~~~
+Playhead 按 [MIT 许可证](LICENSE.Playhead)分发。安装器基于 [EricSoftInstaller](https://github.com/EricZhang233/EricToolBox/tree/377d7ca/EricSoftInstaller)，其源码和许可证位于 `installer/`。

@@ -1,24 +1,12 @@
 param(
-    [string] $OutputPath = (Join-Path $PSScriptRoot 'WsaSmtcBridge.exe')
+    [string] $OutputPath = (Join-Path $PSScriptRoot 'WsaSmtcBridge.exe'),
+    [ValidateSet('Debug', 'Release')][string] $Configuration = 'Release'
 )
 
 $ErrorActionPreference='Stop'
 $root=$PSScriptRoot
-function NativePath([string] $value) { $value.Replace('/','\') }
 $fw="$env:windir/Microsoft.NET/Framework64/v4.0.30319"
 $wm="$env:windir/System32/WinMetadata"
-if (!(Test-Path (Join-Path $root 'Playhead.dll'))) {
-    $archive=Join-Path $root 'playhead.download.nupkg'
-    Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/playhead/1.0.4/playhead.1.0.4.nupkg' -OutFile $archive
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip=[IO.Compression.ZipFile]::OpenRead($archive)
-    try {
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry('lib/net48/Playhead.dll'),(Join-Path $root 'Playhead.dll'),$true)
-    } finally {$zip.Dispose();Remove-Item -LiteralPath $archive}
-}
-$argsBuild=@('/nologo','/target:winexe','/platform:x64','/optimize+',"/out:$OutputPath","/win32icon:$root/wsa.ico","/win32manifest:$root/app.manifest",'/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/r:System.Web.Extensions.dll','/r:System.Numerics.dll','/r:System.Security.dll',"/r:$root/Playhead.dll")
-foreach($name in 'Windows.Media','Windows.Foundation','Windows.Storage'){$argsBuild+="/r:$wm/$name.winmd"}
-foreach($name in 'System.Runtime','System.Runtime.WindowsRuntime','System.Runtime.InteropServices.WindowsRuntime'){$argsBuild+="/r:$fw/$name.dll"}
 
 if (!('WsaBridgeBuildCompression' -as [type])) {
     Add-Type @"
@@ -58,20 +46,58 @@ public static class WsaBridgeBuildCompression
 }
 "@
 }
-$packed=Join-Path $root '.embedded'
-New-Item -ItemType Directory -Force -Path $packed | Out-Null
-$sha=[Security.Cryptography.SHA256]::Create()
-try {
-    foreach($name in 'WsaAndroidMedia.dex','Playhead.dll'){
-        $inputBytes=[IO.File]::ReadAllBytes((Join-Path $root $name))
-        $payload=Join-Path $packed ($name + '.lzms')
-        $digest=Join-Path $packed ($name + '.sha256')
-        [IO.File]::WriteAllBytes($payload,[WsaBridgeBuildCompression]::Encode($inputBytes))
-        [IO.File]::WriteAllBytes($digest,$sha.ComputeHash($inputBytes))
-        $argsBuild+="/resource:$payload,$name.lzms"
-        $argsBuild+="/resource:$digest,$name.sha256"
-    }
-} finally { $sha.Dispose() }
+$versionSource = Join-Path $root 'Version.cs'
+$version = [regex]::Match([IO.File]::ReadAllText($versionSource), '(?<=Version = ")[0-9]+\.[0-9]+\.[0-9]+(?=";)').Value
+if (!$version) { throw 'Version.cs must define a three-part version.' }
 
-& (Join-Path $fw 'csc.exe') @($argsBuild | ForEach-Object { if ($_.Substring(1).Contains('/')) { $_.Substring(0,1) + (NativePath $_.Substring(1)) } else { $_ } }) (Join-Path $root 'WsaSmtcBridge.cs')
-if($LASTEXITCODE){throw "Compiler failed with code $LASTEXITCODE"}
+$tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())
+$buildDirectory = [IO.Directory]::CreateDirectory(
+    (Join-Path $tempRoot ('WsaSmtcBridge.Build.' + [guid]::NewGuid().ToString('N')))).FullName
+try {
+    $archive = Join-Path $buildDirectory 'playhead.nupkg'
+    $playhead = Join-Path $buildDirectory 'Playhead.dll'
+    Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/playhead/1.0.4/playhead.1.0.4.nupkg' -OutFile $archive
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry('lib/net48/Playhead.dll'), $playhead)
+    } finally { $zip.Dispose() }
+
+    $manifestPath = Join-Path $buildDirectory 'app.manifest'
+    $manifest = [xml][IO.File]::ReadAllText((Join-Path $root 'app.manifest'))
+    $manifest.DocumentElement.GetElementsByTagName('assemblyIdentity')[0].SetAttribute('version', "$version.0")
+    $manifest.Save($manifestPath)
+
+    $argsBuild = @('/nologo', '/target:winexe', '/platform:x64', "/out:$OutputPath",
+        "/win32icon:$root/wsa.ico", "/win32manifest:$manifestPath", '/r:System.Windows.Forms.dll',
+        '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll', '/r:System.Numerics.dll',
+        '/r:System.Security.dll', "/r:$playhead")
+    if ($Configuration -eq 'Release') { $argsBuild += '/optimize+' }
+    else { $argsBuild += '/debug:full', '/optimize-' }
+    foreach ($name in 'Windows.Media', 'Windows.Foundation', 'Windows.Storage') { $argsBuild += "/r:$wm/$name.winmd" }
+    foreach ($name in 'System.Runtime', 'System.Runtime.WindowsRuntime', 'System.Runtime.InteropServices.WindowsRuntime') {
+        $argsBuild += "/r:$fw/$name.dll"
+    }
+
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($source in (Join-Path $root 'WsaAndroidMedia.dex'), $playhead) {
+            $name = [IO.Path]::GetFileName($source)
+            $inputBytes = [IO.File]::ReadAllBytes($source)
+            $payload = Join-Path $buildDirectory ($name + '.lzms')
+            $digest = Join-Path $buildDirectory ($name + '.sha256')
+            [IO.File]::WriteAllBytes($payload, [WsaBridgeBuildCompression]::Encode($inputBytes))
+            [IO.File]::WriteAllBytes($digest, $sha.ComputeHash($inputBytes))
+            $argsBuild += "/resource:$payload,$name.lzms", "/resource:$digest,$name.sha256"
+        }
+    } finally { $sha.Dispose() }
+
+    $argsBuild = @($argsBuild | ForEach-Object { $_.Substring(0, 1) + $_.Substring(1).Replace('/', '\') })
+    & (Join-Path $fw 'csc.exe') @argsBuild (Join-Path $root 'WsaSmtcBridge.cs') $versionSource
+    if ($LASTEXITCODE) { throw "Compiler failed with code $LASTEXITCODE" }
+} finally {
+    $resolvedBuildDirectory = (Resolve-Path -LiteralPath $buildDirectory).ProviderPath
+    if ([IO.Path]::GetDirectoryName($resolvedBuildDirectory) -ne $tempRoot) {
+        throw "Temporary build directory escaped $tempRoot."
+    }
+    Remove-Item -LiteralPath $resolvedBuildDirectory -Recurse -Force
+}

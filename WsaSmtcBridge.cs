@@ -25,8 +25,9 @@ using Windows.Storage.Streams;
 [assembly: AssemblyDescription(Program.AppId)]
 [assembly: AssemblyCopyright("eric")]
 [assembly: AssemblyCompany("eric")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion(AppVersion.Version + ".0")]
+[assembly: AssemblyFileVersion(AppVersion.Version + ".0")]
+[assembly: AssemblyInformationalVersion(AppVersion.Version)]
 
 [ComImport, Guid("DDB0472D-C911-4A1F-86D9-DC3D71A95F5A"), InterfaceType(ComInterfaceType.InterfaceIsIInspectable)]
 internal interface ISmtcForWindow
@@ -42,6 +43,7 @@ internal static class Program
     internal const string DisplayName = "WSA";
     private const string MutexName = @"Local\WsaSmtcBridge.eric.app";
     private const string StopName = MutexName + ".Stop";
+    private const string StartupMutexName = MutexName + ".Startup";
     internal static readonly string Cache = Path.Combine(Path.GetTempPath(), "eric", Name);
     private static readonly object LogLock = new object();
     internal static Options Settings;
@@ -49,16 +51,31 @@ internal static class Program
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SetCurrentProcessExplicitAppUserModelID(string id);
 
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetStdHandle(int kind);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool AttachConsole(uint processId);
+
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Contains("--stop")) {
-            try { using (var running = EventWaitHandle.OpenExisting(StopName)) running.Set(); }
-            catch (WaitHandleCannotBeOpenedException) { return 1; }
-            return 0;
-        }
         try {
+            if (args.Any(arg => arg.StartsWith("--setting", StringComparison.Ordinal))) {
+                Settings = new Options { Verbose = args.Contains(Options.VerboseArgument) };
+                ApplySetting(args);
+                return 0;
+            }
+            if (args.Contains("--runargs-stop")) {
+                try { using (var running = EventWaitHandle.OpenExisting(StopName)) running.Set(); }
+                catch (WaitHandleCannotBeOpenedException) { return 1; }
+                return 0;
+            }
+
             Settings = Options.Parse(args);
+            try { UpdateStartup(StartupAction.Repair); }
+            catch (Exception error) { Log("Startup shortcut: " + error.Message); }
+
             bool created;
             using (var singleton = new Mutex(true, MutexName, out created)) {
                 if (!created) return 0;
@@ -72,8 +89,61 @@ internal static class Program
             }
         } catch (Exception error) {
             Log(error.ToString());
-            if (!args.Contains("--no-dialogs")) MessageBox.Show(error.Message, Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!args.Contains(Options.NoDialogsArgument))
+                MessageBox.Show(error.Message, Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
+        }
+    }
+
+    private static void ApplySetting(string[] args)
+    {
+        string[] commands = Enumerable.ToArray(args.Where(arg => arg != Options.VerboseArgument && arg != Options.NoDialogsArgument));
+        if (commands.Length != 1)
+            throw new ArgumentException("Specify one settings command per invocation.");
+
+        string command = commands[0];
+        int separator = command.IndexOf('=');
+        string name = separator < 0 ? command : command.Substring(0, separator);
+        string value = separator < 0 ? "" : command.Substring(separator + 1);
+        switch (name) {
+            case "--setting-startup":
+                if (value.Length == 0) {
+                    WriteSettingValue(UpdateStartup(StartupAction.Query) ? "enable" : "disable");
+                    return;
+                }
+                if (value != "enable" && value != "disable")
+                    throw new ArgumentException(name + " expects enable or disable.");
+                UpdateStartup(value == "enable" ? StartupAction.Register : StartupAction.Unregister);
+                break;
+            case RetrySettings.SettingArgument:
+                if (value.Length == 0) {
+                    WriteSettingValue(RetrySettings.LoadSeconds().ToString(CultureInfo.InvariantCulture));
+                    return;
+                }
+                RetrySettings.Save(value);
+                break;
+            default:
+                throw new ArgumentException("Unknown settings command: " + name);
+        }
+        Log("Applied " + name + ".");
+    }
+
+    private static void WriteSettingValue(string value)
+    {
+        const int standardOutput = -11;
+        const uint attachParentProcess = UInt32.MaxValue;
+        IntPtr output = GetStdHandle(standardOutput);
+        if (output == IntPtr.Zero || output == new IntPtr(-1)) AttachConsole(attachParentProcess);
+        Console.WriteLine(value);
+    }
+
+    private static bool UpdateStartup(StartupAction action)
+    {
+        using (var mutex = new Mutex(false, StartupMutexName)) {
+            try { mutex.WaitOne(); }
+            catch (AbandonedMutexException) { }
+            try { return ShellIdentity.UpdateStartup(action); }
+            finally { mutex.ReleaseMutex(); }
         }
     }
 
@@ -163,32 +233,77 @@ internal static class Program
     }
 }
 
+internal enum StartupAction { Repair, Register, Unregister, Query }
+
 internal sealed class Options
 {
+    internal const string VerboseArgument = "--runargs-verbose";
+    internal const string NoDialogsArgument = "--runargs-no-dialogs";
     internal string Device;
     internal bool NoControl, NoTimeline, KeepNative, Verbose, ResumeSession;
-    internal int RetryMs = 30000;
+    internal int RetryMs;
 
     internal static Options Parse(string[] args)
     {
-        var o = new Options();
+        const string devicePrefix = "--runargs-device=";
+        const string retryArgument = "--runargs-disconnect-sec";
+        const string retryPrefix = retryArgument + "=";
+        var o = new Options { RetryMs = RetrySettings.LoadSeconds() * 1000 };
         foreach (string arg in args) {
-            if (arg == "--no-control") o.NoControl = true;
-            else if (arg == "--no-timeline") o.NoTimeline = true;
-            else if (arg == "--keep-native-wsa-session") o.KeepNative = true;
-            else if (arg == "--verbose") o.Verbose = true;
-            else if (arg == "--resume-session") o.ResumeSession = true;
-            else if (arg == "--no-dialogs") {}
-            else if (arg.StartsWith("--device=", StringComparison.Ordinal)) o.Device = arg.Substring(9);
-            else if (arg.StartsWith("--disconnect-sec=", StringComparison.Ordinal)) {
-                int seconds;
-                if (!Int32.TryParse(arg.Substring(17), out seconds) || seconds < 1 || seconds > 3600)
-                    throw new ArgumentException("--disconnect-sec must be between 1 and 3600.");
-                o.RetryMs = seconds * 1000;
-            } else throw new ArgumentException("Unknown option: " + arg);
+            if (arg == "--runargs-no-control") o.NoControl = true;
+            else if (arg == "--runargs-no-timeline") o.NoTimeline = true;
+            else if (arg == "--runargs-keep-native-wsa-session") o.KeepNative = true;
+            else if (arg == VerboseArgument) o.Verbose = true;
+            else if (arg == "--runargs-resume-session") o.ResumeSession = true;
+            else if (arg == NoDialogsArgument) {}
+            else if (arg.StartsWith(devicePrefix, StringComparison.Ordinal)) o.Device = arg.Substring(devicePrefix.Length);
+            else if (arg.StartsWith(retryPrefix, StringComparison.Ordinal))
+                o.RetryMs = RetrySettings.ParseSeconds(retryArgument, arg.Substring(retryPrefix.Length)) * 1000;
+            else throw new ArgumentException("Unknown option: " + arg);
         }
         return o;
     }
+}
+
+internal static class RetrySettings
+{
+    internal const string SettingArgument = "--setting-disconnect-sec";
+    private const string KeyPath = @"Software\EricSoft\" + Program.Name;
+    private const string ValueName = "DisconnectSeconds";
+    private const int DefaultSeconds = 30;
+    private const int MinSeconds = 1;
+    private const int MaxSeconds = 3600;
+
+    internal static int LoadSeconds()
+    {
+        try {
+            using (var key = Registry.CurrentUser.OpenSubKey(KeyPath)) {
+                if (key != null) {
+                    object value = key.GetValue(ValueName);
+                    if (value is int && IsValid((int)value)) return (int)value;
+                }
+            }
+        } catch (Exception error) {
+            Program.Log("Could not load the retry interval: " + error.Message);
+        }
+        return DefaultSeconds;
+    }
+
+    internal static void Save(string value)
+    {
+        int seconds = ParseSeconds(SettingArgument, value);
+        using (var key = Registry.CurrentUser.CreateSubKey(KeyPath))
+            key.SetValue(ValueName, seconds, RegistryValueKind.DWord);
+    }
+
+    internal static int ParseSeconds(string argument, string value)
+    {
+        int seconds;
+        if (Int32.TryParse(value, out seconds) && IsValid(seconds)) return seconds;
+        throw new ArgumentException(argument + " must be between " + MinSeconds + " and " + MaxSeconds + ".");
+    }
+
+    private static bool IsValid(int seconds) { return seconds >= MinSeconds && seconds <= MaxSeconds; }
 }
 
 internal sealed class AndroidPipe : IDisposable
@@ -378,7 +493,7 @@ internal sealed class AndroidPipe : IDisposable
                 @"^(?:(?:127\.0\.0\.1|localhost):)?([0-9]{1,5})$");
             int port;
             if (!match.Success || !Int32.TryParse(match.Groups[1].Value, out port) || port <= 0 || port > 65535)
-                throw new IOException("--device expects a local WSA port, for example 127.0.0.1:58526.");
+                throw new IOException("--runargs-device expects a local WSA port, for example 127.0.0.1:58526.");
             ports = new[] {port};
         } else {
             ports = CandidatePorts().Distinct();
@@ -1258,7 +1373,7 @@ internal static class ShellIdentity
     [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface ILink
     {
-        void GetPath(IntPtr path, int size, IntPtr data, uint flags);
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int size, IntPtr data, uint flags);
         void GetIDList(out IntPtr list);
         void SetIDList(IntPtr list);
         void GetDescription(IntPtr text, int size);
@@ -1295,6 +1410,85 @@ internal static class ShellIdentity
         void GetValue(ref PropertyKey key, out PropVariant value);
         void SetValue(ref PropertyKey key, ref PropVariant value);
         void Commit();
+    }
+
+    internal static bool UpdateStartup(StartupAction action)
+    {
+        string directory = Environment.GetFolderPath(Environment.SpecialFolder.Startup,
+            Environment.SpecialFolderOption.DoNotVerify);
+        if (String.IsNullOrEmpty(directory)) throw new IOException("Could not locate the Startup folder.");
+        return UpdateStartupShortcuts(directory, Assembly.GetEntryAssembly().Location, action);
+    }
+
+    private static bool UpdateStartupShortcuts(string directory, string exe, StartupAction action)
+    {
+        string[] shortcuts;
+        try { shortcuts = Directory.GetFiles(directory, "*.lnk"); }
+        catch (DirectoryNotFoundException) {
+            if (action != StartupAction.Register) return false;
+            Directory.CreateDirectory(directory);
+            shortcuts = new string[0];
+        }
+
+        string registeredName = Program.Name + ".lnk";
+        bool found = false;
+        foreach (string shortcut in shortcuts) {
+            bool hasRegistrationName = String.Equals(Path.GetFileName(shortcut), registeredName, StringComparison.OrdinalIgnoreCase);
+            if (UpdateStartupShortcut(shortcut, exe, hasRegistrationName, action)) {
+                if (action == StartupAction.Query) return true;
+                found = true;
+            }
+        }
+
+        if (!found && action == StartupAction.Register) {
+            var link = (ILink)new ShellLink();
+            try { SaveStartupShortcut(link, Path.Combine(directory, registeredName), exe); }
+            finally { Marshal.ReleaseComObject(link); }
+            return true;
+        }
+        return found;
+    }
+
+    private static bool UpdateStartupShortcut(string shortcut, string exe, bool hasRegistrationName, StartupAction action)
+    {
+        if (hasRegistrationName) {
+            if (action == StartupAction.Query) return true;
+            if (action == StartupAction.Unregister) {
+                File.Delete(shortcut);
+                return true;
+            }
+        }
+
+        var link = (ILink)new ShellLink();
+        try {
+            var path = new StringBuilder(32768);
+            try {
+                ((IPersistFile)link).Load(shortcut, 0);
+                const uint slgpRawPath = 4;
+                link.GetPath(path, path.Capacity, IntPtr.Zero, slgpRawPath);
+            } catch (COMException) {
+                if (hasRegistrationName) throw;
+                return false;
+            }
+
+            string target = Environment.ExpandEnvironmentVariables(path.ToString());
+            bool current = String.Equals(target, exe, StringComparison.OrdinalIgnoreCase);
+            if (!hasRegistrationName && !current &&
+                !String.Equals(Path.GetFileName(target), Program.Name + ".exe", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (action == StartupAction.Unregister) File.Delete(shortcut);
+            else if (action != StartupAction.Query && !current) SaveStartupShortcut(link, shortcut, exe);
+            return true;
+        } finally { Marshal.ReleaseComObject(link); }
+    }
+
+    private static void SaveStartupShortcut(ILink link, string shortcut, string exe)
+    {
+        link.SetPath(exe);
+        link.SetWorkingDirectory(Path.GetDirectoryName(exe));
+        link.SetIconLocation(exe, 0);
+        ((IPersistFile)link).Save(shortcut, true);
     }
 
     internal static void Register()
