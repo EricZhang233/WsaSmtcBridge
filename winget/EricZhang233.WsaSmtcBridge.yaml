@@ -11,7 +11,7 @@ Installers:
   InstallerType: exe
   Scope: user
   InstallerUrl: "https://github.com/EricZhang233/WsaSmtcBridge/releases/download/v1.0.0/WsaSmtcBridge_Setup_1.0.0.exe"
-  InstallerSha256: E19DF0988B7B70904FA085F7BC1FB940A9BBC462A6EDB4797546F22F68BB3665
+  InstallerSha256: 0D089FD3F3009720715908F9DC65E54045A232E143220F002DFB0C0EF1905D15
   InstallerSwitches:
     Silent: "--quiet"
     SilentWithProgress: "--quiet"
@@ -20,6 +20,6 @@ Installers:
   - DisplayName: "WsaSmtcBridge"
     Publisher: "EricSoft"
     DisplayVersion: "1.0.0"
-    ProductCode: "WsaSmtcBridge.eric.app"
+    ProductCode: "WsaSmtcBridge"
 ManifestType: singleton
 ManifestVersion: 1.6.0
