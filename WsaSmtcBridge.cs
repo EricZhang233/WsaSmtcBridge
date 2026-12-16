@@ -958,12 +958,12 @@ internal sealed class Publisher : IDisposable
     private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 3000000 };
     private readonly System.Windows.Forms.Timer reconcile = new System.Windows.Forms.Timer { Interval = 30000 };
     private readonly System.Windows.Forms.Timer prime = new System.Windows.Forms.Timer { Interval = 250 };
-    private readonly System.Windows.Forms.Timer sleepTimer = new System.Windows.Forms.Timer { Interval = 2500 };
+    private readonly System.Windows.Forms.Timer idleTimer = new System.Windows.Forms.Timer { Interval = 2500 };
     private NowPlayingSessionManager manager;
     private Playhead.Data.MediaPlaybackDataSource watchedNative;
     private uint watchedProcess;
     private IntPtr watchedWindow;
-    private int sleepGeneration;
+    private int idleGeneration, mediaGeneration;
     private Playhead.Enums.MediaPlaybackState? watchedState;
     private Dictionary<string,object> media;
     private int generation, reconcilePending, primeAttempts;
@@ -981,9 +981,10 @@ internal sealed class Publisher : IDisposable
         reconcile.Tick += delegate {
             if (Reconcile() && media == null) reconcile.Stop();
         };
-        sleepTimer.Tick += delegate {
-            sleepTimer.Stop();
-            if (media == null) pipe.Sleep(sleepGeneration);
+        idleTimer.Tick += delegate {
+            idleTimer.Stop();
+            Withdraw();
+            pipe.Sleep(idleGeneration);
         };
         window.BeginInvoke((MethodInvoker)delegate {
             if (!Reconcile()) reconcile.Start();
@@ -1008,25 +1009,19 @@ internal sealed class Publisher : IDisposable
         if (line == "ok") return;
         Post(delegate {
             if (connection < generation) return;
-            if (generation != connection) {
-                generation = connection;
-                Withdraw();
-            }
+            generation = connection;
             try {
                 var data = json.Deserialize<Dictionary<string,object>>(line);
                 if (data == null) return;
                 if (data.ContainsKey("error")) { Program.Log(Text(data, "error")); return; }
                 if (!data.ContainsKey("packageName")) {
-                    Withdraw();
-                    if (!sleepTimer.Enabled || sleepGeneration != connection) {
-                        sleepGeneration = connection;
-                        sleepTimer.Stop();
-                        sleepTimer.Start();
-                    }
+                    // Keep the card during a brief gap. Repeated empty snapshots don't extend it.
+                    idleGeneration = connection;
+                    if (!idleTimer.Enabled) idleTimer.Start();
                     return;
                 }
-                sleepTimer.Stop();
                 Publish(data);
+                idleTimer.Stop();
             } catch (Exception error) { Program.Log("Media update: " + error.Message); }
         });
     }
@@ -1034,14 +1029,13 @@ internal sealed class Publisher : IDisposable
     private void Publish(Dictionary<string,object> incoming)
     {
         bool first = media == null;
-        bool changedSession = !first && (Text(media, "packageName") != Text(incoming, "packageName") ||
-            Number(media, "token") != Number(incoming, "token"));
-        if (changedSession) Withdraw();
-        first = media == null;
+        bool changedSource = first || mediaGeneration != generation ||
+            Text(media, "packageName") != Text(incoming, "packageName") ||
+            Number(media, "token") != Number(incoming, "token");
         if (first) OpenControls();
 
         try {
-            PublishControls(incoming, first);
+            PublishControls(incoming, first, changedSource);
         } catch {
             if (first) Withdraw();
             throw;
@@ -1065,7 +1059,7 @@ internal sealed class Publisher : IDisposable
         }
     }
 
-    private void PublishControls(Dictionary<string,object> incoming, bool first)
+    private void PublishControls(Dictionary<string,object> incoming, bool first, bool changedSource)
     {
         media = incoming;
         actionBits = Program.Settings.NoControl ? 0 : Number(media, "actions");
@@ -1102,7 +1096,7 @@ internal sealed class Publisher : IDisposable
             if (genre.Length != 0) music.Genres.Add(genre);
             metadataKey = key;
         }
-        string image = media.ContainsKey("thumbnail") ? Text(media, "thumbnail") : thumbnailData;
+        string image = changedSource || media.ContainsKey("thumbnail") ? Text(media, "thumbnail") : thumbnailData;
         InMemoryRandomAccessStream previous = null;
         if (image != thumbnailData) {
             previous = art;
@@ -1134,6 +1128,7 @@ internal sealed class Publisher : IDisposable
             }
             controls.UpdateTimelineProperties(timelineValues);
         }
+        mediaGeneration = generation;
         if (first) {
             primeAttempts = 0;
             if (!Reconcile()) prime.Start();
@@ -1345,7 +1340,7 @@ internal sealed class Publisher : IDisposable
 
     private void Send(string command, long required, object value = null)
     {
-        if (media == null || !Has(required)) return;
+        if (media == null || idleTimer.Enabled || mediaGeneration != generation || !Has(required)) return;
         string packageId = Text(media, "packageName");
         if (!System.Text.RegularExpressions.Regex.IsMatch(packageId, @"^[A-Za-z0-9_.]+$")) return;
         string request = command + " " + packageId + " " + Number(media, "token").ToString(CultureInfo.InvariantCulture);
@@ -1399,7 +1394,7 @@ internal sealed class Publisher : IDisposable
         pipe.Snapshot -= OnSnapshot;
         Withdraw();
         CloseManager();
-        sleepTimer.Dispose();
+        idleTimer.Dispose();
         prime.Dispose();
         reconcile.Dispose();
     }
