@@ -31,7 +31,7 @@ WsaSmtcBridge 在后台将 WSA-Next 中 Android 应用的 Media Session 转换�
 .\WsaSmtcBridge.exe --setting-disconnect-sec= | Out-Default
 ~~~
 
-登录自启以 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 中的 `WsaSmtcBridge.eric.app` 为准。程序正常启动时会修正已有自启项中的旧 EXE 路径，保留原有参数。重连间隔保存在 `HKCU\Software\EricSoft\WsaSmtcBridge` 的 `DisconnectSeconds` 值中。
+登录自启以 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 中的 `WsaSmtcBridge` 为准。程序正常启动时会修正该项中的 EXE 路径并保留参数。重连间隔保存在 `HKCU\Software\EricSoft\WsaSmtcBridge` 的 `DisconnectSeconds` 值中。
 
 ## 单次运行参数
 
@@ -53,16 +53,22 @@ WsaSmtcBridge 在后台将 WSA-Next 中 Android 应用的 Media Session 转换�
 
 - 播放后未出现媒体卡片时，确认 WSA 已运行、开发人员模式已开启，并检查 ADB 授权。WSA 偶尔会漏报原生卡片，桥接可能要等到下一次探测才显示会话。
 - 媒体面板中的控制缺失或无效时，检查 Android 应用是否在其 Media Session 中公开了对应操作。
-- 日志位于 `%TEMP%\eric\WsaSmtcBridge\WsaSmtcBridge.log`。
+- 日志和经 DPAPI 加密的 ADB 密钥放在 `%TEMP%\EricSoft\WsaSmtcBridge`。清理缓存后，WSA 可能会要求重新授权 ADB。
 
 ## 源码与发布
 
 Windows 桥接程序位于 `WsaSmtcBridge.cs`，Android 助手源码位于 `WsaAndroidMedia.java`，安装器配置位于 `installer/installer.yaml`。项目构建时会用 Java 编译器和 D8 生成并嵌入 DEX。构建环境需要 JDK 17 或更新版本，以及包含 Android 35 平台和 Build Tools 36.0.0 的 Android SDK。
 
-应用和安装器版本由 `Version.cs` 统一定义。在 GitHub 上发布与之匹配的 `v<版本>` Release 后，工作流会检出该标签对应的提交，编译 Android 助手和 Windows 桥接程序，构建并附加 x64 安装包，并用 `.releasenote.md` 更新发布说明。
+应用和安装器版本由 `Version.cs` 统一定义。发布与之匹配的小写 `v<版本>` 标签后，GitHub Actions 构建 Android 助手和 Windows 桥接程序，再上传 x64 Setup。上传成功后，`.releasenote.md` 第一行写入 Release 标题，第二行起写入正文。
+
+本地构建使用同一个入口。生成 Setup 还需要 PowerShell 7.3 或更新版本、Visual Studio C++ 构建工具和 Windows SDK。
+
+```powershell
+pwsh.exe -NoProfile -File .\installer\build.ps1 -DestinationDirectory .\dist
+```
 
 ## 许可证
 
-项目采用 [GNU GPL v3.0](LICENSE)。Playhead 采用 [MIT 许可证](LICENSE.Playhead)。安装器基于 EricSoftInstaller，源码与许可证位于 [installer](installer)，上游版本为 [`6906339`](https://github.com/EricZhang233/EricToolBox/tree/6906339bd84ccd9f2d2704a540c08b0cecf3847c/EricSoftInstaller)。
+项目采用 [GNU GPL v3.0](LICENSE)。Playhead 采用 [MIT 许可证](LICENSE.Playhead)。安装器源码与许可证位于 [installer](installer)。上游版本为 [EricSoftInstaller v1.0.0](https://github.com/EricZhang233/EricSoftInstaller/tree/8ff650f8fcbe345c71547ad5b26c95340a313953)。
 
 WSA 图标来自 Windows Subsystem for Android。桥接程序使用 [AOSP ADB 协议](https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/android14-release/protocol.txt)。

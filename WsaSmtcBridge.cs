@@ -23,8 +23,8 @@ using Windows.Storage.Streams;
 [assembly: AssemblyTitle(Program.AppId)]
 [assembly: AssemblyProduct(Program.AppId)]
 [assembly: AssemblyDescription(Program.AppId)]
-[assembly: AssemblyCopyright("eric")]
-[assembly: AssemblyCompany("eric")]
+[assembly: AssemblyCopyright("EricSoft")]
+[assembly: AssemblyCompany("EricSoft")]
 [assembly: AssemblyVersion(AppVersion.Version + ".0")]
 [assembly: AssemblyFileVersion(AppVersion.Version + ".0")]
 [assembly: AssemblyInformationalVersion(AppVersion.Version)]
@@ -39,12 +39,12 @@ internal interface ISmtcForWindow
 internal static class Program
 {
     internal const string Name = "WsaSmtcBridge";
-    internal const string AppId = "WsaSmtcBridge.eric.app";
+    internal const string AppId = Name;
     internal const string DisplayName = "WSA";
-    private const string MutexName = @"Local\WsaSmtcBridge.eric.app";
+    private const string MutexName = @"Local\" + AppId;
     private const string StopName = MutexName + ".Stop";
     private const string StartupMutexName = MutexName + ".Startup";
-    internal static readonly string Cache = Path.Combine(Path.GetTempPath(), "eric", Name);
+    internal static readonly string Cache = Path.Combine(Path.GetTempPath(), "EricSoft", Name);
     private static readonly object LogLock = new object();
     internal static Options Settings;
 
@@ -1455,6 +1455,10 @@ internal static class ShellIdentity
     internal static void Register()
     {
         var exe = Assembly.GetEntryAssembly().Location;
+        using (var registration = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + Program.AppId))
+            if (String.Equals(registration?.GetValue("InstallLocation") as string, Path.GetDirectoryName(exe),
+                StringComparison.OrdinalIgnoreCase)) return;
+
         using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\AppUserModelId\" + Program.AppId)) {
             if ((string)key.GetValue("DisplayName") != Program.DisplayName) key.SetValue("DisplayName", Program.DisplayName);
             if ((string)key.GetValue("IconUri") != exe) key.SetValue("IconUri", exe);

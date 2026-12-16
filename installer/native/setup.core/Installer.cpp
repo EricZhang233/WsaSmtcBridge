@@ -1,9 +1,12 @@
 #include "Installation.h"
-#include "miniz.h"
+#include <compressapi.h>
 #include <shlobj.h>
 #include <set>
 #include <algorithm>
 #include <limits>
+#include <cstddef>
+#include <cstdint>
+#include <bit>
 
 namespace setup {
 struct CaseLess { bool operator()(const std::wstring& a, const std::wstring& b) const { return _wcsicmp(a.c_str(), b.c_str()) < 0; } };
@@ -27,71 +30,224 @@ static fs::path PayloadPath(const fs::path& root, const std::wstring& relative) 
     if (top.rfind(L"._", 0) == 0 || top.rfind(L".migration-", 0) == 0 || _wcsicmp(top.c_str(), UninstallerName) == 0) throw std::runtime_error("RESERVED_INSTALL_PATH");
     return path;
 }
-struct Archive {
+// Keep the little-endian layout and chunk size in sync with PayloadArchive.cs.
+static constexpr DWORD PayloadChunkSize = 1024 * 1024;
+static constexpr std::array<char, 8> PayloadMagic{'E', 'S', 'I', 'P', 'K', 'G', '0', '1'};
+
+struct PayloadReader {
     Handle file;
-    mz_zip_archive zip{};
-    explicit Archive(const std::wstring& path) : file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {
+    std::uint64_t cursor = 0;
+    std::uint64_t end = 0;
+
+    bool ReadAt(std::uint64_t offset, void* buffer, DWORD count) {
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        DWORD read = 0;
+        return SetFilePointerEx(file.value, position, nullptr, FILE_BEGIN) &&
+            ReadFile(file.value, buffer, count, &read, nullptr) && read == count;
+    }
+
+    std::uint64_t PackageEnd(std::uint64_t size) {
+        IMAGE_DOS_HEADER dos{};
+        if (!ReadAt(0, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0)
+            return size;
+        auto peOffset = static_cast<std::uint64_t>(dos.e_lfanew);
+        DWORD signature = 0;
+        if (!ReadAt(peOffset, &signature, sizeof(signature)) || signature != IMAGE_NT_SIGNATURE)
+            return size;
+        auto optional = peOffset + sizeof(signature) + sizeof(IMAGE_FILE_HEADER);
+        WORD magic = 0;
+        if (!ReadAt(optional, &magic, sizeof(magic))) return size;
+        size_t directoryOffset = magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC ? offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory) :
+            magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC ? offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory) : 0;
+        if (!directoryOffset) return size;
+        IMAGE_DATA_DIRECTORY certificate{};
+        auto address = optional + directoryOffset + IMAGE_DIRECTORY_ENTRY_SECURITY * sizeof(certificate);
+        if (!ReadAt(address, &certificate, sizeof(certificate)) || !certificate.VirtualAddress || !certificate.Size) return size;
+        if (certificate.VirtualAddress <= address || static_cast<std::uint64_t>(certificate.VirtualAddress) + certificate.Size != size)
+            throw OperationError(ERROR_INVALID_DATA, "INVALID_SETUP_CERTIFICATE_TABLE");
+        return certificate.VirtualAddress;
+    }
+
+    explicit PayloadReader(const std::wstring& path) : file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {
         Check(file.value != INVALID_HANDLE_VALUE, "OpenPackage");
         LARGE_INTEGER size{};
         Check(GetFileSizeEx(file.value, &size) != 0, "GetPackageSize");
-        zip.m_pIO_opaque = file.value;
-        zip.m_pRead = [](void* handle, mz_uint64 offset, void* buffer, size_t count) -> size_t {
-            if (count > MAXDWORD) return 0;
-            LARGE_INTEGER position{}; position.QuadPart = static_cast<LONGLONG>(offset);
-            DWORD read = 0;
-            if (!SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) || !ReadFile(handle, buffer, static_cast<DWORD>(count), &read, nullptr)) return 0;
-            return read;
-        };
-        Check(mz_zip_reader_init(&zip, static_cast<mz_uint64>(size.QuadPart), 0) != 0, "OpenZip");
+        auto packageEnd = PackageEnd(static_cast<std::uint64_t>(size.QuadPart));
+        constexpr auto footerSize = 2 * sizeof(std::uint64_t) + PayloadMagic.size();
+        if (packageEnd < footerSize) throw std::runtime_error("PAYLOAD_INVALID_FOOTER");
+        auto footer = packageEnd - footerSize;
+        std::uint64_t start = 0, length = 0;
+        std::array<char, PayloadMagic.size()> magic{};
+        if (!ReadAt(footer, &start, sizeof(start)) ||
+            !ReadAt(footer + sizeof(start), &length, sizeof(length)) ||
+            !ReadAt(footer + sizeof(start) + sizeof(length), magic.data(), static_cast<DWORD>(magic.size())) ||
+            magic != PayloadMagic || !start || start > footer || length > footer - start || footer - start - length > 7)
+            throw std::runtime_error("PAYLOAD_INVALID_FOOTER");
+        cursor = start;
+        end = start + length;
     }
-    ~Archive() { mz_zip_reader_end(&zip); }
+
+    void Skip(std::uint64_t count) {
+        if (count > end - cursor) throw std::runtime_error("PAYLOAD_TRUNCATED");
+        cursor += count;
+    }
+
+    void Read(void* buffer, DWORD count) {
+        auto position = cursor;
+        Skip(count);
+        Check(ReadAt(position, buffer, count), "ReadPayload");
+    }
+
+    template<class T> T ReadValue() {
+        T value{};
+        Read(&value, sizeof(value));
+        return value;
+    }
 };
-static std::vector<std::wstring> Extract(const Options& options, const std::wstring& package, const fs::path& staging) {
-    Archive archive(package);
-    std::vector<std::wstring> files;
-    std::set<std::wstring, CaseLess> names;
-    mz_uint count = mz_zip_reader_get_num_files(&archive.zip);
-    if (count > 100000) throw std::runtime_error("ZIP_TOO_MANY_FILES");
-    mz_uint64 total = 0;
-    for (mz_uint i = 0; i < count; ++i) {
+
+struct PayloadEntry {
+    std::wstring relative;
+    std::uint64_t size = 0, start = 0, end = 0;
+    std::array<unsigned char, 32> digest{};
+};
+
+struct PayloadDecoder {
+    DECOMPRESSOR_HANDLE handle = nullptr;
+    std::vector<unsigned char> input = std::vector<unsigned char>(PayloadChunkSize);
+    std::vector<unsigned char> output = std::vector<unsigned char>(PayloadChunkSize);
+
+    PayloadDecoder() {
+        Check(CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &handle) != 0, "CreatePayloadDecompressor");
+    }
+
+    ~PayloadDecoder() { CloseDecompressor(handle); }
+
+    void Write(const Options& options, PayloadReader& archive, const PayloadEntry& entry, HANDLE file) {
+        archive.cursor = entry.start;
+        archive.end = entry.end;
+        for (auto remaining = entry.size; remaining != 0;) {
+            CheckCancelled(options);
+            auto expected = static_cast<DWORD>(std::min<std::uint64_t>(remaining, PayloadChunkSize));
+            auto stored = archive.ReadValue<DWORD>();
+            if (!stored || stored > expected) throw std::runtime_error("PAYLOAD_INVALID_CHUNK");
+            archive.Read(input.data(), stored);
+            const auto* bytes = input.data();
+            if (stored < expected) {
+                SIZE_T decoded = 0;
+                Check(Decompress(handle, input.data(), stored, output.data(), expected, &decoded) != 0 &&
+                    decoded == expected, "DecompressPayload");
+                bytes = output.data();
+            }
+            DWORD written = 0;
+            Check(WriteFile(file, bytes, expected, &written, nullptr) && written == expected, "WritePayload");
+            remaining -= expected;
+        }
+        if (archive.cursor != archive.end) throw std::runtime_error("PAYLOAD_INVALID_FILE_LENGTH");
+        LARGE_INTEGER start{};
+        Check(SetFilePointerEx(file, start, nullptr, FILE_BEGIN) != 0, "RewindPayloadFile");
+        if (Sha256(file) != entry.digest) throw std::runtime_error("PAYLOAD_HASH_MISMATCH");
         CheckCancelled(options);
-        mz_zip_archive_file_stat stat{};
-        Check(mz_zip_reader_file_stat(&archive.zip, i, &stat) != 0, "ZipFileStat");
-        if (stat.m_is_directory) continue;
-        if (stat.m_is_encrypted || (stat.m_method != 0 && stat.m_method != 8) || ((stat.m_external_attr >> 16) & 0170000) == 0120000) throw std::runtime_error("ZIP_UNSUPPORTED_ENTRY");
-        auto length = mz_zip_reader_get_filename(&archive.zip, i, nullptr, 0);
-        if (!length || length > 32768) throw std::runtime_error("ZIP_INVALID_FILENAME");
+        Check(FlushFileBuffers(file) != 0, "FlushPayload");
+    }
+};
+
+static void CheckFreeSpace(const fs::path& path, std::uint64_t bytes) {
+    ULARGE_INTEGER available{};
+    Check(GetDiskFreeSpaceExW(path.c_str(), &available, nullptr, nullptr) != 0, "ReadSetupFreeDiskSpace");
+    if (available.QuadPart < bytes)
+        throw OperationError(ERROR_DISK_FULL, "SETUP_INSUFFICIENT_DISK_SPACE");
+}
+static void CheckWindowsBuild() {
+    if (!MinimumWindowsBuild) return;
+    using GetVersion = LONG (WINAPI*)(OSVERSIONINFOW*);
+    auto address = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    OSVERSIONINFOW version{sizeof(version)};
+    if (!address || std::bit_cast<GetVersion>(address)(&version) < 0 || version.dwBuildNumber < MinimumWindowsBuild)
+        throw OperationError(ERROR_OLD_WIN_VERSION, "SETUP_UNSUPPORTED_WINDOWS_VERSION");
+}
+static bool HasPrerequisite(const PrerequisiteSetting& requirement) {
+    for (auto view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
+        Key key;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, requirement.key, 0, KEY_QUERY_VALUE | view, &key.value) != ERROR_SUCCESS)
+            continue;
+        if (!*requirement.value || RegQueryValueExW(key.value, requirement.value, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+            return true;
+    }
+    return false;
+}
+static void CheckPrerequisites(const Options& options, const fs::path& staging) {
+    for (const auto& requirement : Prerequisites) {
+        CheckCancelled(options);
+        if (HasPrerequisite(requirement)) continue;
+        if (!*requirement.package) throw OperationError(ERROR_INSTALL_FAILURE,
+            "SETUP_MISSING_PREREQUISITE " + Utf8(requirement.name));
+        auto binary = Owned(staging, requirement.package);
+        Handle image(CreateFileW(binary.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (image.value == INVALID_HANDLE_VALUE || !VerifySha256(image.value, requirement.sha256))
+            throw OperationError(ERROR_INVALID_IMAGE_HASH, "SETUP_PREREQUISITE_CHECKSUM_MISMATCH");
+        Log(L"Installing prerequisite " + std::wstring(requirement.name));
+        auto result = Run(binary.wstring(), requirement.arguments, false);
+        if (result == ERROR_SUCCESS_REBOOT_REQUIRED || result == ERROR_SUCCESS_REBOOT_INITIATED)
+            throw OperationError(ERROR_INSTALL_SUSPEND, "SETUP_RETRY_AFTER_PREREQUISITE_RESTART");
+        if (result || !HasPrerequisite(requirement))
+            throw OperationError(ERROR_INSTALL_FAILURE, "SETUP_PREREQUISITE_FAILED " + Utf8(requirement.name));
+    }
+}
+static std::vector<std::wstring> Extract(const Options& options, const std::wstring& package, const fs::path& staging,
+    std::uint64_t backupBytes = 0) {
+    PayloadReader archive(package);
+    auto count = archive.ReadValue<std::uint32_t>();
+    if (count > 100000) throw std::runtime_error("PAYLOAD_TOO_MANY_FILES");
+    std::vector<PayloadEntry> entries;
+    entries.reserve(count);
+    std::set<std::wstring, CaseLess> names;
+    std::uint64_t total = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        CheckCancelled(options);
+        auto length = archive.ReadValue<DWORD>();
+        if (!length || length > 32767) throw std::runtime_error("PAYLOAD_INVALID_FILENAME");
+        PayloadEntry entry;
+        entry.size = archive.ReadValue<std::uint64_t>();
+        auto stored = archive.ReadValue<std::uint64_t>();
+        if (entry.size > 4ull * 1024 * 1024 * 1024 || total > 8ull * 1024 * 1024 * 1024 - entry.size)
+            throw std::runtime_error("PAYLOAD_TOO_LARGE");
+        total += entry.size;
+        archive.Read(entry.digest.data(), static_cast<DWORD>(entry.digest.size()));
         std::string name(length, 0);
-        Check(mz_zip_reader_get_filename(&archive.zip, i, name.data(), length) == length, "ZipFileName");
-        name.pop_back();
+        archive.Read(name.data(), length);
+        if (name.find('\0') != std::string::npos) throw std::runtime_error("PAYLOAD_INVALID_FILENAME");
         auto relative = Wide(name);
         std::replace(relative.begin(), relative.end(), L'/', L'\\');
         auto target = PayloadPath(staging, relative);
-        relative = fs::relative(target, staging).wstring();
-        if (!names.insert(relative).second) throw std::runtime_error("ZIP_DUPLICATE_ENTRY");
-        total += stat.m_uncomp_size;
-        if (stat.m_uncomp_size > 4ull * 1024 * 1024 * 1024 || total > 8ull * 1024 * 1024 * 1024) throw std::runtime_error("ZIP_TOO_LARGE");
-        fs::create_directories(target.parent_path());
-        Handle output(CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-        Check(output.value != INVALID_HANDLE_VALUE, "CreatePayloadFile");
-        struct Output { HANDLE file; const Options* options; } context{output.value, &options};
-        auto write = [](void* opaque, mz_uint64 offset, const void* buffer, size_t bytes) -> size_t {
-            auto state = static_cast<Output*>(opaque);
-            if ((state->options->cancellation && state->options->cancellation->load()) || (!state->options->cancelFile.empty() && GetFileAttributesW(state->options->cancelFile.c_str()) != INVALID_FILE_ATTRIBUTES)) return 0;
-            HANDLE handle = state->file;
-            if (bytes > MAXDWORD) return 0;
-            LARGE_INTEGER position{}; position.QuadPart = static_cast<LONGLONG>(offset);
-            DWORD written = 0;
-            if (!SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) || !WriteFile(handle, buffer, static_cast<DWORD>(bytes), &written, nullptr)) return 0;
-            return written;
-        };
-        auto extracted = mz_zip_reader_extract_to_callback(&archive.zip, i, write, &context, 0);
+        entry.relative = target.lexically_relative(staging).wstring();
+        if (!names.insert(entry.relative).second) throw std::runtime_error("PAYLOAD_DUPLICATE_ENTRY");
+        entry.start = archive.cursor;
+        archive.Skip(stored);
+        entry.end = archive.cursor;
+        entries.push_back(std::move(entry));
+    }
+    if (archive.cursor != archive.end) throw std::runtime_error("PAYLOAD_INVALID_LENGTH");
+    if (!names.contains(MainExecutable)) throw std::runtime_error("PACKAGE_MISSING_MAIN");
+    CheckFreeSpace(staging, total + backupBytes);
+
+    PayloadDecoder decoder;
+    std::vector<std::wstring> files;
+    for (const auto& entry : entries) {
         CheckCancelled(options);
-        Check(extracted != 0, "ExtractPayloadCRC");
-        Check(FlushFileBuffers(output.value) != 0, "FlushPayload");
+        const auto& relative = entry.relative;
+        if (options.components) {
+            auto top = fs::path(relative).begin()->wstring();
+            auto component = std::ranges::find_if(Components, [&](const auto& entry) { return _wcsicmp(top.c_str(), entry.directory) == 0; });
+            if (component != Components.end() && !ComponentSelected(*options.components, component->id)) continue;
+        }
+        auto target = PayloadPath(staging, relative);
+        fs::create_directories(target.parent_path());
+        Handle output(CreateFileW(target.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        Check(output.value != INVALID_HANDLE_VALUE, "CreatePayloadFile");
+        decoder.Write(options, archive, entry, output.value);
         files.push_back(relative);
     }
-    if (!names.contains(MainExecutable)) throw std::runtime_error("PACKAGE_MISSING_MAIN");
     return files;
 }
 static void SafeRemoveTree(const fs::path& root, const fs::path& path) {
@@ -182,7 +338,7 @@ static Record NewRegistration(const Options& options, const Record& previous, co
     }
     auto locations = InstallShortcuts(options);
     record.menu = (options.update ? !previous.menu.empty() : options.menu) ? locations.menu : L"";
-    bool desktop = options.update ? fs::is_regular_file(locations.desktop) : options.desktop;
+    bool desktop = options.repair ? !previous.desktop.empty() : options.update ? fs::is_regular_file(locations.desktop) : options.desktop;
     record.desktop = desktop ? locations.desktop : L"";
     record.version = version;
     unsigned long long size = 0;
@@ -196,31 +352,54 @@ static bool RemoveDesktopShortcut(const Options& options, const Record& previous
         && _wcsicmp(previous.desktop.c_str(), desktop.c_str()) == 0
         && ShortcutTargets(previous.desktop, (fs::path(options.root) / MainExecutable).wstring());
 }
+static bool StartupEnabled(const Options& options, const Record& previous) {
+    return options.startupScope != StartupRegistryScope::Off && StartupMode != StartupPolicy::Disabled &&
+        (StartupMode == StartupPolicy::Required || options.startup.value_or(previous ?
+            !previous.startup.empty() || !previous.systemStartup.empty() : StartupMode == StartupPolicy::Checked));
+}
+static bool StartupNeedsElevation(const Options& options) {
+    auto previous = ReadRegistration(options.owner);
+    if (!previous) {
+        previous.root = options.root;
+        previous.owner = options.owner;
+        previous.startupScope = options.startupScope;
+        ReadOwnedStartup(previous);
+    }
+    const bool systemStartup = !previous.systemStartup.empty() ||
+        (options.startupScope == StartupRegistryScope::System && StartupEnabled(options, previous) &&
+            !ConfiguredStartupTarget(options.root).empty());
+    return systemStartup && !CanWriteSystemStartup();
+}
 static void PrepareStartup(const Options& options, Record& previous, Record& next) {
     auto root = fs::path(options.root);
-    auto configured = ConfiguredStartupTarget(root, false);
-    if (StartupMode == StartupPolicy::Disabled && configured.empty() &&
-        previous.startupTarget.empty() && !options.startup.has_value()) return;
-    auto actual = ReadRunStartup(options.owner);
-    if (RunStartupTargets(actual, configured)) previous.startup = actual;
-    bool owned = !actual.empty() && actual == previous.startup;
-    if (!owned) previous.startup.clear();
+    if (!previous) {
+        previous.root = options.root;
+        previous.owner = options.owner;
+        previous.startupScope = options.startupScope;
+        ReadOwnedStartup(previous);
+    }
+    next.startupScope = options.startupScope;
+    next.startupTarget.clear();
+    next.startup.clear();
+    next.systemStartup.clear();
     auto target = ConfiguredStartupTarget(root);
-    bool required = StartupMode == StartupPolicy::Required;
-    if (previous && owned && previous.startupTarget.empty() && !required && !options.startup.has_value()) {
-        next.startup = previous.startup;
+    bool enable = !target.empty() && StartupEnabled(options, previous);
+    if (options.startup.value_or(false) && !enable) throw std::runtime_error("STARTUP_TARGET_UNAVAILABLE");
+    if (!enable) return;
+    auto actual = ReadRunStartup(options.owner, options.startupScope);
+    auto system = options.startupScope == StartupRegistryScope::System;
+    const auto& owned = system ? previous.systemStartup : previous.startup;
+    if (!actual.empty() && actual != owned) throw std::runtime_error(Utf8(Text("Installer_StartupConflict")));
+    auto& command = system ? next.systemStartup : next.startup;
+    if (!system && previous && previous.startupScope == options.startupScope && !owned.empty() && previous.startupTarget.empty() &&
+        StartupMode != StartupPolicy::Required && !options.startup.has_value()) {
+        command = owned;
         return;
     }
-    bool enable = StartupMode != StartupPolicy::Disabled && !target.empty() && (required ||
-        options.startup.value_or(previous ? owned : StartupMode == StartupPolicy::Checked));
-    if (options.startup.value_or(false) && !enable) throw std::runtime_error("STARTUP_TARGET_UNAVAILABLE");
-    if (enable && !actual.empty() && !owned) throw std::runtime_error(Utf8(Text("Installer_StartupConflict")));
-    next.startupTarget = enable ? target : std::wstring{};
-    next.startup = enable ? Quote(target) : std::wstring{};
-    if (enable) {
-        auto arguments = ConfiguredStartupArguments(root);
-        if (!arguments.empty()) next.startup += L" " + arguments;
-    }
+    next.startupTarget = target;
+    command = Quote(target);
+    auto arguments = ConfiguredStartupArguments(root);
+    if (!arguments.empty()) command += L" " + arguments;
 }
 static std::vector<std::wstring> AffectedShortcuts(const Options& options, const Record& previous, const Record& next) {
     std::vector<std::wstring> shortcuts{next.desktop, next.menu};
@@ -235,26 +414,37 @@ static void ApplyRegistration(const Options& options, const Record& previous, Re
         if (options.startup.value_or(false)) throw std::runtime_error("STARTUP_TARGET_UNAVAILABLE");
         next.startupTarget = previous.startupTarget;
         next.startup = previous.startup;
+        next.systemStartup = previous.systemStartup;
+        next.startupScope = previous.startupScope;
         Log(L"Startup target was unavailable after deployment");
     }
     CheckCancelled(options);
-    UpdateRunStartup(options.owner, previous.startup, next.startup);
+    if (!next.systemStartup.empty() && !next.startupTarget.empty())
+        CheckSystemExecutable(next.startupTarget, "SYSTEM_STARTUP_EXECUTABLE_NOT_PROTECTED");
+    UpdateStartupRegistration(previous, next);
+    UpdateManagedRegistration(previous, next);
     WriteRegistration(next);
     if (options.checkpoint) options.checkpoint("install-registration-written");
 }
 std::wstring Install(const Options& requested, const std::wstring& package, const std::vector<unsigned char>& uninstaller, const std::wstring& version) {
     Options options = requested;
+    CheckWindowsBuild();
     options.root = options.update || options.stage ? ValidateRoot(options.root) : Destination(options.root);
     auto root = options.root;
-    if ((MachineInstall && !IsUserAnAdmin()) || !CanWrite(root)) {
+    if ((MachineInstall && !IsUserAnAdmin()) || !CanWrite(root) || StartupNeedsElevation(options)) {
+        RequireElevation(options);
         if (options.stage || IsUserAnAdmin() != FALSE) throw std::runtime_error(Utf8(Text("Installer_DirectoryNotWritable")));
-        auto parameters = L"--quiet --stage --directory " + Quote(root) + L" --owner-sid " + Quote(options.owner) + (options.update ? L" --update" : L"");
+        auto parameters = L"--quiet --stage --directory " + Quote(root) + L" --owner-sid " + Quote(options.owner)
+            + (options.repair ? L" --repair" : options.update ? L" --update" : L"");
         if (options.expectedSha256) parameters += L" --sha256 " + Quote(*options.expectedSha256);
         parameters += options.desktop ? L" --desktop" : L" --no-desktop";
         parameters += options.menu ? L" --start-menu" : L" --no-start-menu";
         if (options.startup.has_value()) parameters += *options.startup ? L" --startup" : L" --no-startup";
+        if (options.components) parameters += L" --components " + Quote(*options.components);
         if (!options.cancelFile.empty()) parameters += L" --cancel-file " + Quote(options.cancelFile);
-        if (Run(package, parameters, true) != 0) { CheckCancelled(options); throw std::runtime_error(Utf8(Text("Installer_Failed"))); }
+        if (options.onLocks) parameters += L" --interactive-locks";
+        auto result = RunTrustedElevation(options, package, parameters + OperationArguments(options, false));
+        if (result != 0) { CheckCancelled(options); throw OperationError(result, Utf8(Text("Installer_Failed"))); }
         return root;
     }
     Log(L"Install start root=" + root + L" owner=" + options.owner);
@@ -262,25 +452,46 @@ std::wstring Install(const Options& requested, const std::wstring& package, cons
     ProductLease product(options.owner);
     fs::create_directories(root);
     DirectoryLease lease(root);
-    if (HasPendingTransaction(options)) CloseApplication(root);
+    if (HasPendingTransaction(options)) CloseApplicationForRecovery(options);
     RecoverTransactions(options);
     auto previous = ReadRegistration(options.owner);
     if (options.update && !previous) throw std::runtime_error("INSTALL_REGISTRATION_MISMATCH");
     if (previous && _wcsicmp(previous.root.c_str(), root.c_str()) != 0) throw std::runtime_error(Utf8(Text("Installer_AlreadyInstalled")));
-    if (auto restriction = InstallVersionRestriction(previous.version, version)) {
+    options.components = SelectComponents(options.components, previous.components);
+    if (options.repair && !EqualDisplayVersions(previous.version, version))
+        throw OperationError(ERROR_PRODUCT_VERSION, "REPAIR_REQUIRES_INSTALLED_VERSION");
+    if (auto restriction = options.repair ? nullptr : InstallVersionRestriction(previous.version, version)) {
         Log(Wide(restriction) + L" installed=" + previous.version + L" target=" + version);
         throw std::runtime_error(Utf8(Text(restriction)));
     }
-    CloseApplication(root);
     auto staging = Owned(root, L"._install_staging");
     RemoveSetupTree(root, staging);
     fs::create_directory(staging);
     try {
-        auto incoming = Extract(options, package, staging);
         auto manifest = Owned(root, Manifest);
         std::vector<std::wstring> previousFiles;
-        if (previous && fs::exists(manifest)) previousFiles = ReadLines(manifest);
-        for (const auto& relative : previousFiles) PayloadPath(root, relative);
+        if (previous && fs::exists(manifest)) {
+            UnlockFiles(options, {manifest}, false, GENERIC_READ);
+            previousFiles = ReadLines(manifest);
+        }
+        std::uint64_t backupBytes = uninstaller.size() + 65536;
+        if (previous) {
+            for (const auto& name : {Manifest, UninstallerName}) {
+                auto path = Owned(root, name);
+                if (fs::is_regular_file(path)) backupBytes += fs::file_size(path);
+            }
+            for (const auto& relative : previousFiles) {
+                auto path = PayloadPath(root, relative);
+                if (fs::is_regular_file(path)) backupBytes += fs::file_size(path);
+            }
+        }
+        auto incoming = Extract(options, package, staging, backupBytes);
+        if (options.checkPrerequisites) CheckPrerequisites(options, staging);
+        std::erase_if(incoming, [](const auto& name) {
+            return std::ranges::any_of(Prerequisites, [&](const auto& requirement) { return _wcsicmp(name.c_str(), requirement.package) == 0; });
+        });
+        if (!options.onLocks && (options.inUse == InUsePolicy::Force || options.inUse == InUsePolicy::Close))
+            CloseApplication(options, previous && options.inUse == InUsePolicy::Force);
         for (const auto& relative : incoming) PayloadPath(root, relative);
         if (uninstaller.size() < 2 || uninstaller.size() > MAXDWORD || uninstaller[0] != 'M' || uninstaller[1] != 'Z')
             throw std::runtime_error("INVALID_UNINSTALLER_RESOURCE");
@@ -300,21 +511,36 @@ std::wstring Install(const Options& requested, const std::wstring& package, cons
             if (!owned.contains(relative) && fs::exists(Owned(root, relative)))
                 throw std::runtime_error(Utf8(Text("Installer_DirectoryOccupied")));
         std::set<std::wstring, CaseLess> incomingNames(incoming.begin(), incoming.end());
-        owned.insert(incomingNames.begin(), incomingNames.end());
         std::vector<std::wstring> affected(owned.begin(), owned.end());
+        for (const auto& relative : incoming)
+            if (!owned.contains(relative)) affected.push_back(relative);
         auto next = NewRegistration(options, previous, staging, incoming, version);
+        next.components = *options.components;
+        next.managed = ConfiguredManagedPlan;
         auto removeDesktop = RemoveDesktopShortcut(options, previous, next);
         PrepareStartup(options, previous, next);
+        std::vector<fs::path> installedPaths;
+        for (const auto& relative : owned) installedPaths.push_back(Owned(root, relative));
+        if (!options.onLocks && (options.inUse == InUsePolicy::Force || options.inUse == InUsePolicy::Close))
+            StopManagedServices(previous);
+        UnlockFiles(options, installedPaths, static_cast<bool>(previous));
         ApplyTransaction(options, previous, next, affected, AffectedShortcuts(options, previous, next), false, [&] {
             for (const auto& relative : previousFiles) {
                 CheckCancelled(options);
-                if (!incomingNames.contains(relative)) fs::remove(PayloadPath(root, relative));
+                if (!incomingNames.contains(relative)) RemoveInstalledFile(options, PayloadPath(root, relative));
             }
             for (const auto& relative : incoming) {
                 CheckCancelled(options);
                 auto target = Owned(root, relative);
                 fs::create_directories(target.parent_path());
-                Check(MoveFileExW((staging / relative).c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0, "InstallPayloadFile");
+                auto source = staging / relative;
+                constexpr DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+                if (MoveFileExW(source.c_str(), target.c_str(), flags)) continue;
+                if (owned.contains(relative) && SharingConflict(GetLastError())) {
+                    UnlockFiles(options, {target});
+                    if (MoveFileExW(source.c_str(), target.c_str(), flags)) continue;
+                }
+                Check(false, "InstallPayloadFile");
             }
             if (options.checkpoint) options.checkpoint("install-files-replaced");
             ApplyRegistration(options, previous, next, removeDesktop);
@@ -333,11 +559,12 @@ void ExtractOnly(const Options& requested, const std::wstring& package) {
     options.root = options.stage ? ValidateRoot(options.root) : Destination(options.root);
     auto root = options.root;
     if (!CanWrite(root)) {
+        RequireElevation(options);
         if (options.stage || IsUserAnAdmin() != FALSE) throw std::runtime_error(Utf8(Text("Installer_DirectoryNotWritable")));
         auto parameters = L"--quiet --stage --extract --directory " + Quote(root) + L" --owner-sid " + Quote(options.owner);
         if (options.expectedSha256) parameters += L" --sha256 " + Quote(*options.expectedSha256);
         if (!options.cancelFile.empty()) parameters += L" --cancel-file " + Quote(options.cancelFile);
-        auto result = Run(package, parameters, true);
+        auto result = RunTrustedElevation(options, package, parameters + OperationArguments(options, false));
         CheckCancelled(options);
         if (result != 0) throw std::runtime_error(Utf8(Text("Installer_Failed")));
         return;

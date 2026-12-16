@@ -27,6 +27,7 @@ struct InstallerPage {
     void (*draw)(const InstallerPageContext&);
     bool (*canContinue)(const InstallerPageContext&);
     void (*onContinue)(const InstallerPageContext&);
+    // A missing or blank title uses the localized page default.
     const wchar_t* (*title)();
 
     constexpr InstallerPage(void (*drawPage)(const InstallerPageContext&), bool (*allowNext)(const InstallerPageContext&),

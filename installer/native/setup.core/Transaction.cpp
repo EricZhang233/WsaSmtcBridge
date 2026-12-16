@@ -22,8 +22,13 @@ fs::path TransactionFile(const fs::path& root, const std::wstring& relative) {
         throw std::runtime_error("INVALID_TRANSACTION_PATH");
     return path;
 }
-void CopyDurably(const fs::path& source, const fs::path& destination) {
-    Check(CopyFileW(source.c_str(), destination.c_str(), FALSE) != 0, "CopyTransactionFile");
+void CopyDurably(const fs::path& source, const fs::path& destination, const Options* options = nullptr) {
+    BOOL copied = CopyFileW(source.c_str(), destination.c_str(), FALSE);
+    if (!copied && options && SharingConflict(GetLastError())) {
+        UnlockFiles(*options, {source}, false, GENERIC_READ);
+        copied = CopyFileW(source.c_str(), destination.c_str(), FALSE);
+    }
+    Check(copied != 0, "CopyTransactionFile");
     DWORD attributes = GetFileAttributesW(destination.c_str());
     Check(attributes != INVALID_FILE_ATTRIBUTES, "ReadTransactionFileAttributes");
     if (attributes & FILE_ATTRIBUTE_READONLY)
@@ -54,17 +59,19 @@ void SaveState(const fs::path& transaction, const TransactionState& state) {
     std::vector<std::wstring> values{state.operation.root, state.operation.owner, state.operation.id,
         state.before.id, state.before.version, state.before.date, state.before.desktop, state.before.menu, state.before.startup, std::to_wstring(state.before.size),
         state.uninstall ? L"uninstall" : L"install", state.removeData ? L"remove" : L"keep",
-        state.before.startupTarget, state.operation.startupTarget, state.operation.startup};
+        state.before.startupTarget, state.operation.startupTarget, state.operation.startup, state.before.components,
+        state.before.managed, state.operation.managed, state.before.systemStartup, state.operation.systemStartup,
+        StartupScopeName(state.before.startupScope), StartupScopeName(state.operation.startupScope)};
     for (auto& value : values) value.insert(0, 1, L'=');
     WriteLines(transaction / L"registration", values);
 }
 TransactionState ReadState(const fs::path& transaction, const fs::path& root, const Options& options) {
     auto values = ReadLines(Owned(transaction, L"registration"));
-    if ((values.size() != 12 && values.size() != 15) ||
+    if ((values.size() != 12 && values.size() != 15 && values.size() != 16 && values.size() != 18 && values.size() != 22) ||
         std::any_of(values.begin(), values.end(), [](const auto& value) { return value.empty() || value.front() != L'='; }))
         throw std::runtime_error("INVALID_TRANSACTION_STATE");
     for (auto& value : values) value.erase(0, 1);
-    if (!SamePath(values[0], root) || ((!MachineInstall || values.size() == 15) && values[1] != options.owner) || !ValidId(values[2])
+    if (!SamePath(values[0], root) || ((!MachineInstall || values.size() >= 15) && values[1] != options.owner) || !ValidId(values[2])
         || (!values[3].empty() && values[3] != values[2])
         || (values[10] != L"install" && values[10] != L"uninstall")
         || (values[11] != L"remove" && values[11] != L"keep"))
@@ -83,10 +90,21 @@ TransactionState ReadState(const fs::path& transaction, const fs::path& root, co
     state.before.size = std::stoul(values[9]);
     state.uninstall = values[10] == L"uninstall";
     state.removeData = values[11] == L"remove";
-    if (values.size() == 15) {
+    if (values.size() >= 15) {
         state.before.startupTarget = values[12];
         state.operation.startupTarget = values[13];
         state.operation.startup = values[14];
+    }
+    if (values.size() >= 16) state.before.components = values[15];
+    if (values.size() >= 18) {
+        state.before.managed = values[16];
+        state.operation.managed = values[17];
+    }
+    if (values.size() == 22) {
+        state.before.systemStartup = values[18];
+        state.operation.systemStartup = values[19];
+        state.before.startupScope = ParseStartupScope(values[20]);
+        state.operation.startupScope = ParseStartupScope(values[21]);
     }
     if (state.uninstall && !state.before) throw std::runtime_error("INVALID_TRANSACTION_IDENTITY");
     return state;
@@ -110,11 +128,16 @@ bool SameFileContents(const fs::path& original, const fs::path& backup) {
     }
     return first.eof();
 }
-void RestoreFile(const fs::path& root, const fs::path& transaction, const std::wstring& name) {
+void RestoreFile(const fs::path& root, const fs::path& transaction, const std::wstring& name, const Options* options = nullptr) {
     auto path = TransactionFile(root, name);
     auto backup = Owned(transaction / L"files", name);
-    if (!fs::exists(backup)) { RemoveFile(path); return; }
+    if (!fs::exists(backup)) {
+        if (options) UnlockFiles(*options, {path});
+        RemoveFile(path);
+        return;
+    }
     if (SameFileContents(path, backup)) return;
+    if (options) UnlockFiles(*options, {path});
     fs::create_directories(path.parent_path());
     auto copy = Owned(transaction, L"restore.tmp");
     RemoveFile(copy);
@@ -206,6 +229,7 @@ bool RecoverLegacyUninstall(const fs::path& root, const fs::path& backup, const 
             if (!link.empty() && SamePath(link, expected) && !fs::exists(link)) Shortcut(executable, link);
         auto operation = before;
         operation.startup.clear();
+        operation.systemStartup.clear();
         RestoreTransactionRegistration(before, operation);
     }
     Discard(root, backup);
@@ -238,10 +262,11 @@ void RestoreLinks(const fs::path& root, const fs::path& transaction, const Optio
 }
 void VerifyDataPlan(const fs::path& transaction, const Options& options) {
     auto plan = Owned(transaction, L"data.list");
-    if (fs::exists(plan) ? ReadLines(plan) != UninstallDataPlan(options) : HasExplicitDataLocations)
+    if (!fs::exists(plan) || ReadLines(plan) != UninstallDataPlan(options))
         throw std::runtime_error("UNINSTALL_DATA_CONFIGURATION_CHANGED");
 }
-bool Resolve(const fs::path& root, const fs::path& transaction, const Options& options, bool locatedByRegistration) {
+bool Resolve(const fs::path& root, const fs::path& transaction, const Options& options, bool locatedByRegistration,
+    std::optional<bool>* postAction) {
     if (!fs::exists(transaction)) return false;
     bool uninstalled = false;
     if (fs::exists(Owned(transaction, L"prepared"))) {
@@ -251,7 +276,8 @@ bool Resolve(const fs::path& root, const fs::path& transaction, const Options& o
         if (current && (current.id != state.operation.id || !SamePath(root, current.root)))
             throw std::runtime_error("INSTALL_ID_MISMATCH");
         if (!fs::exists(Owned(transaction, L"committed"))) {
-            for (const auto& name : ReadLines(Owned(transaction, L"files.list"))) RestoreFile(root, transaction, name);
+            StopManagedServices(state.operation);
+            for (const auto& name : ReadLines(Owned(transaction, L"files.list"))) RestoreFile(root, transaction, name, &options);
             RestoreLinks(root, transaction, options);
             RestoreTransactionRegistration(state.before, state.operation);
             Log(L"Rolled back an unfinished setup transaction");
@@ -260,6 +286,10 @@ bool Resolve(const fs::path& root, const fs::path& transaction, const Options& o
             if (current) RemoveRegistration(current);
             if (state.removeData) CompleteUninstallData(options);
             RemoveFile(Owned(root, UninstallerName));
+            if (postAction) {
+                if (fs::exists(Owned(transaction, L"post-action-selected"))) *postAction = true;
+                else if (fs::exists(Owned(transaction, L"post-action-skipped"))) *postAction = false;
+            }
             uninstalled = true;
             Log(L"Finished cleanup of a committed uninstall");
         }
@@ -293,45 +323,65 @@ std::wstring FindInterruptedInstallation(const Options& options) {
     } catch (const std::exception&) { Log(L"Ignored invalid recovery directory in install registration"); }
     return {};
 }
+void CloseApplicationForRecovery(const Options& options) {
+    const auto pending = PendingRoot(options.owner);
+    const auto registered = ReadRegistration(options.owner);
+    const bool owned = SamePath(options.root, pending) || (registered && SamePath(options.root, registered.root));
+    if (!options.onLocks && !options.worker && (options.inUse == InUsePolicy::Force || options.inUse == InUsePolicy::Close))
+        CloseApplication(options, owned && options.inUse == InUsePolicy::Force);
+    if (owned) UnlockFiles(options, {}, true);
+}
 bool RecoverPendingTransaction(const Options& options) {
     if (!HasPendingTransaction(options)) return false;
     auto transaction = Owned(options.root, TransactionDirectory);
-    bool needsDataAccess = false;
-    if (SamePath(options.root, PendingRoot(options.owner)) && fs::exists(Owned(transaction, L"committed"))) {
+    bool needsDataAccess = false, needsStartupAccess = false;
+    if (SamePath(options.root, PendingRoot(options.owner)) && fs::exists(Owned(transaction, L"prepared"))) {
         auto state = ReadState(transaction, options.root, options);
-        if (state.uninstall && state.removeData) {
+        auto committed = fs::exists(Owned(transaction, L"committed"));
+        if (committed && state.uninstall && state.removeData) {
             VerifyDataPlan(transaction, options);
             needsDataAccess = UninstallDataNeedsElevation(options);
         }
+        if (state.before.systemStartup != state.operation.systemStartup && !CanWriteSystemStartup()) {
+            auto actual = ReadRunStartup(options.owner, StartupRegistryScope::System);
+            needsStartupAccess = committed ? state.uninstall && actual == state.before.systemStartup && !actual.empty() :
+                actual == state.operation.systemStartup;
+        }
     }
-    if ((MachineInstall && !IsUserAnAdmin()) || !CanWrite(options.root) || needsDataAccess) {
+    if ((MachineInstall && !IsUserAnAdmin()) || !CanWrite(options.root) || needsDataAccess || needsStartupAccess) {
+        RequireElevation(options);
         if (options.stage || IsUserAnAdmin()) throw std::runtime_error(Utf8(Text("Installer_DirectoryNotWritable")));
         auto arguments = L"--quiet --stage --recover --directory " + Quote(options.root) + L" --owner-sid " + Quote(options.owner);
         if (options.worker) arguments += L" --worker";
         else if (options.expectedSha256) arguments += L" --sha256 " + Quote(*options.expectedSha256);
-        auto result = Run(Self(), arguments, true);
-        if (result != 0) throw std::runtime_error(Utf8(Text("Installer_Failed")));
+        if (options.onLocks) arguments += L" --interactive-locks";
+        if (options.worker) throw OperationError(ERROR_ELEVATION_REQUIRED, "RUN_INSTALLED_UNINSTALLER_AS_ADMIN");
+        auto result = RunTrustedElevation(options, Self(), arguments + OperationArguments(options, false));
+        if (result != 0) throw OperationError(result, Utf8(Text("Installer_Failed")));
         return !ReadRegistration(options.owner);
     }
-    ProductLease owner(options.owner);
     bool uninstalled = false;
-    if (fs::is_directory(options.root)) {
-        DirectoryLease directory(options.root);
-        if (options.worker && SamePath(options.root, PendingRoot(options.owner))) StopUninstallProcesses(options.root);
-        else CloseApplication(options.root);
-        uninstalled = RecoverTransactions(options);
-    } else if (SamePath(options.root, PendingRoot(options.owner))) {
-        SetPendingRoot(options.owner, L"");
+    auto postAction = options.postAction;
+    {
+        ProductLease owner(options.owner);
+        if (fs::is_directory(options.root)) {
+            DirectoryLease directory(options.root);
+            CloseApplicationForRecovery(options);
+            uninstalled = RecoverTransactions(options, &postAction);
+        } else if (SamePath(options.root, PendingRoot(options.owner))) {
+            SetPendingRoot(options.owner, L"");
+        }
+        if (uninstalled && fs::is_directory(options.root) && fs::is_empty(options.root)) fs::remove(options.root);
     }
-    if (uninstalled && fs::is_directory(options.root) && fs::is_empty(options.root)) fs::remove(options.root);
+    if (uninstalled && options.afterUninstall) options.afterUninstall(options.root, postAction);
     return uninstalled;
 }
-bool RecoverTransactions(const Options& options) {
+bool RecoverTransactions(const Options& options, std::optional<bool>* postAction) {
     auto root = fs::path(options.root);
     auto pending = PendingRoot(options.owner);
     if (!pending.empty() && !SamePath(root, pending)) throw std::runtime_error("SETUP_RECOVERY_DIRECTORY_MISMATCH");
     RemoveSetupTree(root, Owned(root, CleanupDirectory));
-    bool uninstalled = Resolve(root, Owned(root, TransactionDirectory), options, !pending.empty());
+    bool uninstalled = Resolve(root, Owned(root, TransactionDirectory), options, !pending.empty(), postAction);
     RecoverLegacyInstall(root, Owned(root, InstallBackup), options);
     uninstalled = RecoverLegacyUninstall(root, Owned(root, UninstallBackup), options) || uninstalled;
     RemoveSetupTree(root, Owned(root, L"._install_staging"));
@@ -356,7 +406,7 @@ void ApplyTransaction(const Options& options, const Record& before, const Record
             if (!fs::is_regular_file(source)) throw std::runtime_error("TRANSACTION_TARGET_IS_DIRECTORY");
             auto backup = Owned(transaction / L"files", name);
             fs::create_directories(backup.parent_path());
-            CopyDurably(source, backup);
+            CopyDurably(source, backup, before ? &options : nullptr);
         }
         auto locations = InstallShortcuts(options);
         std::vector<std::wstring> links;
@@ -369,12 +419,17 @@ void ApplyTransaction(const Options& options, const Record& before, const Record
         }
         WriteLines(transaction / L"links", links);
         if (uninstall && !options.keepData) WriteLines(transaction / L"data.list", UninstallDataPlan(options));
+        if (uninstall && options.postAction.has_value())
+            Mark(transaction, *options.postAction ? L"post-action-selected" : L"post-action-skipped");
         Mark(transaction, L"prepared");
         apply();
         Mark(transaction, L"committed");
     } catch (...) {
         auto failure = std::current_exception();
-        RecoverTransactions(options);
+        auto recovery = options;
+        recovery.cancellation.reset();
+        recovery.cancelFile.clear();
+        RecoverTransactions(recovery);
         std::rethrow_exception(failure);
     }
     if (options.checkpoint) options.checkpoint(uninstall ? "uninstall-committed" : "install-committed");
